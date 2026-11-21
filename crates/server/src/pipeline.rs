@@ -2,9 +2,19 @@ use crate::shm_writer::SharedMemoryWriter;
 use lookahead_protocol::filter::OneEuroFilter;
 use lookahead_protocol::mapping::{MappingConfig, PoseMapper};
 use lookahead_protocol::packet::PosePacket;
+use lookahead_protocol::shm::TrackIrSharedData;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+#[derive(Clone, Copy)]
+pub struct LivePoseSnapshot {
+    pub input_yaw: f32,
+    pub input_pitch: f32,
+    pub input_roll: f32,
+    pub output: TrackIrSharedData,
+    pub packets_per_second: u32,
+}
 
 pub struct PosePipeline {
     shm_writer: Arc<SharedMemoryWriter>,
@@ -14,7 +24,9 @@ pub struct PosePipeline {
     roll_filter: RwLock<OneEuroFilter>,
     packets_counter: AtomicU32,
     packets_last_2s: AtomicU32,
-    is_client_connected: AtomicBool,
+    last_input_yaw: AtomicU32,
+    last_input_pitch: AtomicU32,
+    last_input_roll: AtomicU32,
     is_tracking_active: AtomicBool,
 }
 
@@ -28,15 +40,19 @@ impl PosePipeline {
             roll_filter: RwLock::new(OneEuroFilter::new(0.8, 0.015, 1.0)),
             packets_counter: AtomicU32::new(0),
             packets_last_2s: AtomicU32::new(0),
-            is_client_connected: AtomicBool::new(false),
+            last_input_yaw: AtomicU32::new(0.0f32.to_bits()),
+            last_input_pitch: AtomicU32::new(0.0f32.to_bits()),
+            last_input_roll: AtomicU32::new(0.0f32.to_bits()),
             is_tracking_active: AtomicBool::new(false),
         })
     }
 
     pub async fn process_incoming_pose(&self, packet: &PosePacket) {
         self.packets_counter.fetch_add(1, Ordering::Relaxed);
-        self.is_client_connected.store(true, Ordering::Relaxed);
         self.is_tracking_active.store(packet.is_face_detected, Ordering::Relaxed);
+        self.last_input_yaw.store(packet.yaw.to_bits(), Ordering::Relaxed);
+        self.last_input_pitch.store(packet.pitch.to_bits(), Ordering::Relaxed);
+        self.last_input_roll.store(packet.roll.to_bits(), Ordering::Relaxed);
 
         let time_sec = packet.timestamp_us as f64 / 1_000_000.0;
 
@@ -63,9 +79,8 @@ impl PosePipeline {
     }
 
     pub async fn tick_timeout_and_smooth_center(&self) {
-        let (yaw, pitch, roll) = {
-            let mut mapper = self.mapper.write().await;
-            mapper.get_interpolated_pose()
+        let Some((yaw, pitch, roll)) = self.mapper.write().await.get_interpolated_pose() else {
+            return;
         };
 
         self.shm_writer.update_pose(yaw, pitch, roll, 0.0, 0.0, 0.0);
@@ -92,13 +107,20 @@ impl PosePipeline {
         count
     }
 
+    pub fn live_snapshot(&self) -> LivePoseSnapshot {
+        LivePoseSnapshot {
+            input_yaw: f32::from_bits(self.last_input_yaw.load(Ordering::Relaxed)),
+            input_pitch: f32::from_bits(self.last_input_pitch.load(Ordering::Relaxed)),
+            input_roll: f32::from_bits(self.last_input_roll.load(Ordering::Relaxed)),
+            output: self.shm_writer.snapshot(),
+            packets_per_second: self.packets_last_2s.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn get_packets_last_2s(&self) -> u32 {
         self.packets_last_2s.load(Ordering::Relaxed)
     }
 
-    pub fn is_phone_connected(&self) -> bool {
-        self.is_client_connected.load(Ordering::Relaxed)
-    }
 
     pub fn is_tracking_active(&self) -> bool {
         self.is_tracking_active.load(Ordering::Relaxed)

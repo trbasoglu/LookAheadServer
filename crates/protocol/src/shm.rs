@@ -20,6 +20,11 @@ pub struct TrackIrSharedData {
     pub raw_y: f32,
     pub raw_z: f32,
     pub status: u32,
+    /// Incremented by NPClient64.dll each time the game requests NP_GetData.
+    pub npclient_poll_count: u32,
+    /// Written by NPClient64.dll: status returned to the game on the last NP_GetData
+    /// (0 = active, 1 = disabled) in the low byte; bit 8 set once NP_StartDataTransmission was called.
+    pub npclient_last_status: u32,
 }
 
 impl TrackIrSharedData {

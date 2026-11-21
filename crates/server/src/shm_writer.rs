@@ -37,7 +37,7 @@ impl SharedMemoryWriter {
                 )?;
 
                 let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
-                if view.is_null() {
+                if view.Value.is_null() {
                     let _ = windows::Win32::Foundation::CloseHandle(handle);
                     return Err(anyhow::anyhow!("Failed to map view of shared memory"));
                 }
@@ -45,7 +45,7 @@ impl SharedMemoryWriter {
                 Ok(Arc::new(Self {
                     data_id: AtomicU32::new(1),
                     win_handle: handle,
-                    win_view: view.0,
+                    win_view: view.Value,
                 }))
             }
         }
@@ -56,6 +56,20 @@ impl SharedMemoryWriter {
                 data_id: AtomicU32::new(1),
                 fallback_data: std::sync::RwLock::new(TrackIrSharedData::default()),
             }))
+        }
+    }
+
+    pub fn snapshot(&self) -> TrackIrSharedData {
+        #[cfg(windows)]
+        unsafe {
+            if !self.win_view.is_null() {
+                return std::ptr::read_volatile(self.win_view as *const TrackIrSharedData);
+            }
+            TrackIrSharedData::default()
+        }
+        #[cfg(not(windows))]
+        {
+            self.fallback_data.read().map(|value| *value).unwrap_or_default()
         }
     }
 
@@ -75,12 +89,19 @@ impl SharedMemoryWriter {
             raw_y: y,
             raw_z: z,
             status: 1, // Active tracking
+            npclient_poll_count: 0, // Written by NPClient64.dll, preserved below.
+            npclient_last_status: 0, // Written by NPClient64.dll, preserved below.
         };
 
         #[cfg(windows)]
         unsafe {
             if !self.win_view.is_null() {
-                std::ptr::write_volatile(self.win_view as *mut TrackIrSharedData, data);
+                let bytes_before_poll_counter = std::mem::offset_of!(TrackIrSharedData, npclient_poll_count);
+                std::ptr::copy_nonoverlapping(
+                    (&data as *const TrackIrSharedData).cast::<u8>(),
+                    self.win_view.cast::<u8>(),
+                    bytes_before_poll_counter,
+                );
             }
         }
 

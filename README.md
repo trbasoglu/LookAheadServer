@@ -1,5 +1,9 @@
 # LookAhead — Windows PC Server & TrackIR Bridge (ETS2 / ATS)
 
+> **⚠️ TEST DERLEMESİ — 21 Aralık 2026'da sona erer.**
+> Bu derleme yalnızca test amaçlıdır. Production sürümüne geçmeden önce
+> `main.rs` içindeki `EXPIRY` sabitini ve `check_expiry()` fonksiyonunu kaldırın.
+
 <p align="center">
   <b>Android LookAhead uygulamasından gelen baş pozlarını okuyarak Euro Truck Simulator 2 ve American Truck Simulator'e doğrudan TrackIR verisi sağlayan bağımsız, yüksek performanslı Rust sunucusu.</b>
 </p>
@@ -68,3 +72,24 @@ cargo build --release
 ```bash
 cargo run --bin lookahead-server
 ```
+
+### Dağıtım (kurulum paketi):
+Windows'ta, depo kökünden:
+```bat
+scripts\build-installer.cmd             :: derler ve dist\LookAhead-Setup-<sürüm>.exe üretir
+scripts\build-installer.cmd -SkipBuild  :: hazır target\release çıktısını paketler
+```
+Gerekenler: Rust (MSVC + Windows SDK) ve Inno Setup 6 (`winget install JRSoftware.InnoSetup`). Sürüm `Cargo.toml` içindeki `[workspace.package] version` değerinden alınır.
+
+Kurulum paketi yönetici izniyle Program Files'a kurar; güvenlik duvarı kuralını (UDP/TCP 4242) ekler, isteğe bağlı olarak Windows açılışında tepside başlatır ve HUD eklentisini Steam'deki ETS2/ATS'ye kopyalar. TrackIR yönlendirmesini sunucunun kendisi yapar; kaldırıcı önceki yönlendirmeyi (ör. opentrack) geri yükler. Paket imzasızdır, indirildiğinde SmartScreen uyarısı çıkar.
+
+### Windows Kurulumu (NPClient64.dll):
+Geliştirme için (kurulum paketi olmadan):
+Oyun (ETS2/ATS) kapalıyken depo kökünden:
+```bat
+scripts\install.cmd                  :: derler, %LOCALAPPDATA%\LookAhead'e kurar, registry'yi yönlendirir
+scripts\install.cmd -SkipBuild       :: hazır target\release çıktısını kurar
+scripts\install.cmd -AddFirewallRule :: (yönetici) UDP/TCP 4242 için güvenlik duvarı kuralı
+scripts\install.cmd -Uninstall       :: önceki NPClient yolunu (ör. opentrack) geri yükler, dosyaları siler
+```
+Oyunlar DLL'i `Path + "NPClient64.dll"` şeklinde yüklediği için registry `Path` değeri sonunda `\` ile yazılır. Kurulumdan sonra sunucuyu `%LOCALAPPDATA%\LookAhead\lookahead-server.exe` konumundan başlatın. Sunucu, opentrack'te olduğu gibi bazı oyunların aradığı sahte `TrackIR.exe` sürecini de başlatır.

@@ -1,143 +1,221 @@
-use crate::diagnostics::DiagnosticEngine;
-use crate::pipeline::PosePipeline;
-use crate::qr::generate_qr_terminal;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+//! Windows notification-area icon. It runs on its own thread with its own message loop so it keeps
+//! working (status dot, menu) while the window is hidden and egui is not painting.
 
-pub struct TrayManager {
-    pipeline: Arc<PosePipeline>,
-    auth_key: Arc<tokio::sync::RwLock<String>>,
-    local_ip: String,
-    port: u16,
-    is_autostart_enabled: AtomicBool,
+use crate::i18n::{fill, s};
+use crate::state::Status;
+
+/// Requests from the tray that need the window.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub enum UiRequest {
+    ShowPairing,
+    ShowDiagnostics,
 }
 
-impl TrayManager {
-    pub fn new(
-        pipeline: Arc<PosePipeline>,
-        auth_key: Arc<tokio::sync::RwLock<String>>,
-        local_ip: String,
-        port: u16,
-    ) -> Self {
-        Self {
-            pipeline,
-            auth_key,
-            local_ip,
-            port,
-            is_autostart_enabled: AtomicBool::new(true),
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn status_text(status: &Status) -> (&'static str, String) {
+    match status {
+        Status::Tracking => (s().phone_connected, s().receiving_pose.into()),
+        Status::NoFace => (s().phone_connected, s().searching_face.into()),
+        Status::WaitingForPhone => (s().status_waiting, s().press_start.into()),
+        Status::OutputTaken(name) => (s().game_on_other, fill(s().hop_taken, &[name])),
+    }
+}
+
+pub fn status_rgb(status: &Status) -> [u8; 3] {
+    match status {
+        Status::Tracking => [0x10, 0xB9, 0x81],
+        Status::NoFace | Status::OutputTaken(_) => [0xF5, 0x9E, 0x0B],
+        Status::WaitingForPhone => [0x57, 0x60, 0x6A],
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::autostart;
+    use crate::state::ServerHandle;
+    use std::sync::mpsc::Sender;
+    use crate::Cleanup;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, FindWindowW, PeekMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, MSG,
+        PM_REMOVE, SW_RESTORE, SW_SHOW,
+    };
+
+    pub struct TrayContext {
+        pub handle: Arc<ServerHandle>,
+        pub egui_ctx: eframe::egui::Context,
+        pub hwnd: isize,
+        pub requests: Sender<UiRequest>,
+        pub cleanup: Arc<Cleanup>,
+    }
+
+    /// Second launch (e.g. double-clicking while autostarted): bring the running window forward.
+    pub fn already_running() -> bool {
+        unsafe {
+            let _mutex = CreateMutexW(None, true, w!("Local\\LookAheadServer"));
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                // Leak the handle on purpose: it must live as long as the process.
+                std::mem::forget(_mutex);
+                return false;
+            }
+            if let Ok(hwnd) = FindWindowW(None, w!("LookAhead")) {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            true
         }
     }
 
-    pub async fn print_status_banner(&self) {
-        let is_connected = self.pipeline.is_phone_connected();
-        let is_tracking = self.pipeline.is_tracking_active();
+    pub fn spawn(tc: TrayContext) {
+        std::thread::Builder::new()
+            .name("tray".into())
+            .spawn(move || {
+                if let Err(error) = run(tc) {
+                    tracing::error!("Tepsi simgesi oluşturulamadı: {error}");
+                }
+            })
+            .expect("spawn tray thread");
+    }
 
-        println!("\n╔══════════════════════════════════════════════════════╗");
-        println!("║               LOOKAHEAD HEAD TRACKER                 ║");
-        println!("║                 PC Sunucusu (v0.1.0)                 ║");
-        println!("╠══════════════════════════════════════════════════════╣");
-        if is_connected && is_tracking {
-            println!("║  ● [BAĞLI] Telefon bağlı · Poz alınıyor (Aktif)      ║");
-        } else if is_connected {
-            println!("║  ○ [BAĞLI] Telefon bağlı · Yüz aranıyor              ║");
-        } else {
-            println!("║  ○ [BEKLENİYOR] Telefon bağlantısı bekleniyor        ║");
+    pub fn show_window(tc: &TrayContext) {
+        let hwnd = HWND(tc.hwnd as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
         }
-        println!("║  IP: {}:{}                        ║", self.local_ip, self.port);
-        println!("╠══════════════════════════════════════════════════════╣");
-        println!("║  1. Eşleştir (QR kod göster)                         ║");
-        println!("║  2. Merkezle                                         ║");
-        println!("║  3. Çıkışı bana ver (TrackIR Registry Yönlendir)      ║");
-        println!("║  4. Neden çalışmıyor? (Tanı motorunu çalıştır)       ║");
-        println!("║  5. Windows ile başlat [{}]                        ║", 
-            if self.is_autostart_enabled.load(Ordering::Relaxed) { "✓ Açık" } else { "  Kapalı" });
-        println!("║  6. Çık                                              ║");
-        println!("╚══════════════════════════════════════════════════════╝\n");
+        // Keep winit's own visibility state in sync and paint right away.
+        tc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+        tc.egui_ctx.request_repaint();
     }
 
-    pub async fn show_qr(&self) {
-        let key = self.auth_key.read().await;
-        let qr = generate_qr_terminal(&self.local_ip, self.port, &key, "Masaüstü PC");
-        println!("\n--- PC EŞLEŞTİRME QR KODU ---");
-        println!("Telefondan LookAhead uygulamasını açın ve bu kodu okutun:");
-        println!("{}\n", qr);
+    fn icon_for(status: &Status) -> anyhow::Result<Icon> {
+        const SIZE: u32 = 32;
+        Ok(Icon::from_rgba(crate::icon::rgba(SIZE, Some(status_rgb(status))), SIZE, SIZE)?)
     }
 
-    pub async fn center(&self) {
-        self.pipeline.center().await;
-        println!("✓ Baş pozisyonu merkeze sıfırlandı.");
-    }
+    fn run(tc: TrayContext) -> anyhow::Result<()> {
+        let status_item = MenuItem::new("", false, None);
+        let open = MenuItem::new(s().tray_open, true, None);
+        let pair = MenuItem::new(s().tray_pair, true, None);
+        let center = MenuItem::new(s().center, true, None);
+        let diagnose = MenuItem::new(s().why_not_working, true, None);
+        let autostart_item = CheckMenuItem::new(s().autostart, true, autostart::is_enabled(), None);
+        let quit = MenuItem::new(s().tray_quit, true, None);
+        let mut lang = crate::i18n::current();
+        let menu = Menu::new();
+        menu.append_items(&[
+            &status_item,
+            &PredefinedMenuItem::separator(),
+            &open,
+            &pair,
+            &center,
+            &diagnose,
+            &autostart_item,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ])?;
 
-    pub fn claim_output(&self) {
-        #[cfg(windows)]
-        {
-            use windows::core::w;
-            use windows::Win32::System::Registry::{
-                RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ,
-            };
+        let mut status = tc.handle.status();
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_icon(icon_for(&status)?)
+            .with_tooltip(tooltip(&tc, &status))
+            .build()?;
+        let (title, sub) = status_text(&status);
+        status_item.set_text(format!("{title} · {sub}"));
 
-            let current_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-                .unwrap_or_else(|| std::path::PathBuf::from("."));
-
-            let dll_dir = current_dir.to_string_lossy().to_string();
-
+        let mut last_refresh = Instant::now();
+        let mut force_refresh = false;
+        loop {
             unsafe {
-                let mut hkey = windows::Win32::System::Registry::HKEY::default();
-                let res = RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    w!(r"Software\NaturalPoint\NATURALPOINT\NPClient Location"),
-                    0,
-                    None,
-                    windows::Win32::System::Registry::REG_OPTION_NON_VOLATILE,
-                    KEY_WRITE,
-                    None,
-                    &mut hkey,
-                    None,
-                );
-
-                if res.is_ok() {
-                    let wide_val: Vec<u16> = dll_dir.encode_utf16().chain(std::iter::once(0)).collect();
-                    let _ = RegSetValueExW(
-                        hkey,
-                        w!("Path"),
-                        0,
-                        REG_SZ,
-                        Some(std::slice::from_raw_parts(
-                            wide_val.as_ptr() as *const u8,
-                            wide_val.len() * 2,
-                        )),
-                    );
-                    println!("✓ Kayıt defteri LookAhead NPClient64.dll konumuna başarıyla yönlendirildi.");
-                } else {
-                    println!("! Kayıt defteri anahtarı yazılamadı.");
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
             }
-        }
 
-        #[cfg(not(windows))]
-        {
-            println!("✓ Çıkışı bana ver: Non-Windows ortamı (simüle edildi).");
+            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                    show_window(&tc);
+                }
+            }
+
+            while let Ok(event) = MenuEvent::receiver().try_recv() {
+                let id = event.id;
+                if id == *open.id() {
+                    show_window(&tc);
+                } else if id == *pair.id() {
+                    show_window(&tc);
+                    let _ = tc.requests.send(UiRequest::ShowPairing);
+                } else if id == *center.id() {
+                    tc.handle.center();
+                } else if id == *diagnose.id() {
+                    show_window(&tc);
+                    let _ = tc.requests.send(UiRequest::ShowDiagnostics);
+                } else if id == *autostart_item.id() {
+                    if let Err(error) = autostart::set(autostart_item.is_checked()) {
+                        tracing::warn!("Windows ile başlat değiştirilemedi: {error}");
+                    }
+                    autostart_item.set_checked(autostart::is_enabled());
+                } else if id == *quit.id() {
+                    tc.cleanup.shutdown();
+                    std::process::exit(0);
+                }
+            }
+
+            if crate::i18n::current() != lang {
+                lang = crate::i18n::current();
+                open.set_text(s().tray_open);
+                pair.set_text(s().tray_pair);
+                center.set_text(s().center);
+                diagnose.set_text(s().why_not_working);
+                autostart_item.set_text(s().autostart);
+                quit.set_text(s().tray_quit);
+                force_refresh = true;
+            }
+
+            if force_refresh || last_refresh.elapsed() >= Duration::from_millis(500) {
+                last_refresh = Instant::now();
+                let now = tc.handle.status();
+                if force_refresh || now != status {
+                    force_refresh = false;
+                    status = now;
+                    let _ = tray.set_icon(Some(icon_for(&status)?));
+                    let (title, sub) = status_text(&status);
+                    status_item.set_text(format!("{title} · {sub}"));
+                }
+                let _ = tray.set_tooltip(Some(tooltip(&tc, &status)));
+                // The window's switch may have changed it.
+                autostart_item.set_checked(autostart::is_enabled());
+            }
+
+            std::thread::sleep(Duration::from_millis(16));
         }
     }
 
-    pub fn run_diagnostics(&self) {
-        let packets = self.pipeline.get_packets_last_2s();
-        let results = DiagnosticEngine::run_all(packets);
-
-        println!("\n=== NEDEN ÇALIŞMIYOR? — TANI RAPORU ===");
-        for res in results {
-            let symbol = if res.passed { "✓ [BAŞARILI]" } else { "✗ [SORUN VAR]" };
-            println!("{} {}: {}", symbol, res.name, res.details);
+    fn tooltip(tc: &TrayContext, status: &Status) -> String {
+        let (title, sub) = status_text(status);
+        match status {
+            Status::Tracking => format!(
+                "LookAhead · {title}, {}",
+                fill(s().per_second, &[&tc.handle.pipeline.get_packets_last_2s()])
+            ),
+            _ => format!("LookAhead · {title}, {sub}"),
         }
-        println!("========================================\n");
-    }
-
-    pub fn toggle_autostart(&self) {
-        let current = self.is_autostart_enabled.load(Ordering::Relaxed);
-        let next = !current;
-        self.is_autostart_enabled.store(next, Ordering::Relaxed);
-        println!("✓ Windows ile başlatma: {}", if next { "Açıldı" } else { "Kapatıldı" });
     }
 }
+
+#[cfg(windows)]
+pub use imp::{already_running, spawn, TrayContext};

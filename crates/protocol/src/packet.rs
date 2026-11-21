@@ -3,7 +3,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const PACKET_HEADER_SIZE: usize = 1 + 1 + 4 + 8; // 14
 pub const PACKET_PAYLOAD_SIZE: usize = (6 * 4) + 1;  // 25
 pub const HMAC_SIZE: usize = 8;
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn test_packet_serialization_roundtrip() {
         let original = PosePacket {
-            version: 1,
+            version: PROTOCOL_VERSION,
             is_face_detected: true,
             is_calibrated: true,
             sequence: 142,

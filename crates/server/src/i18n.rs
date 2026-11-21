@@ -1,0 +1,766 @@
+//! UI languages. The first start follows the Windows display language (English when unsupported);
+//! a choice made in the window is saved and wins afterwards.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    Tr,
+    En,
+    Fr,
+    De,
+    Es,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 5] = [Lang::Tr, Lang::En, Lang::Fr, Lang::De, Lang::Es];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Tr => "tr",
+            Lang::En => "en",
+            Lang::Fr => "fr",
+            Lang::De => "de",
+            Lang::Es => "es",
+        }
+    }
+
+    /// Shown in the language picker in the language itself.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::Tr => "Türkçe",
+            Lang::En => "English",
+            Lang::Fr => "Français",
+            Lang::De => "Deutsch",
+            Lang::Es => "Español",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Lang> {
+        let primary = code.split(['-', '_', '.']).next()?.to_ascii_lowercase();
+        Lang::ALL.into_iter().find(|l| l.code() == primary)
+    }
+
+    fn strings(self) -> &'static Strings {
+        match self {
+            Lang::Tr => &TR,
+            Lang::En => &EN,
+            Lang::Fr => &FR,
+            Lang::De => &DE,
+            Lang::Es => &ES,
+        }
+    }
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(1);
+
+pub fn current() -> Lang {
+    Lang::ALL[CURRENT.load(Ordering::Relaxed) as usize]
+}
+
+/// Strings for the current language.
+pub fn s() -> &'static Strings {
+    current().strings()
+}
+
+pub fn init() {
+    let lang = platform::saved()
+        .and_then(|c| Lang::from_code(&c))
+        .or_else(|| platform::system().and_then(|c| Lang::from_code(&c)))
+        .unwrap_or(Lang::En);
+    apply(lang);
+}
+
+pub fn set(lang: Lang) {
+    apply(lang);
+    platform::save(lang.code());
+}
+
+fn apply(lang: Lang) {
+    let index = Lang::ALL.iter().position(|l| *l == lang).unwrap_or(1);
+    CURRENT.store(index as u8, Ordering::Relaxed);
+}
+
+/// Replaces each `{}` in `template` with the next argument.
+pub fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut args = args.iter();
+    let mut rest = template;
+    while let Some(i) = rest.find("{}") {
+        out.push_str(&rest[..i]);
+        match args.next() {
+            Some(arg) => out.push_str(&arg.to_string()),
+            None => out.push_str("{}"),
+        }
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
+mod platform {
+    use windows::core::w;
+    use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES};
+    use windows::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
+
+    pub fn saved() -> Option<String> {
+        let mut buffer = [0u16; 16];
+        let mut size = (buffer.len() * 2) as u32;
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\LookAhead"),
+                w!("Language"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+            .ok()
+            .ok()?;
+        }
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..len]))
+    }
+
+    pub fn save(code: &str) {
+        let wide: Vec<u16> = code.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\LookAhead"),
+                w!("Language"),
+                REG_SZ.0,
+                Some(wide.as_ptr().cast()),
+                (wide.len() * 2) as u32,
+            );
+        }
+    }
+
+    /// Windows display language as a locale name, e.g. "tr-TR".
+    pub fn system() -> Option<String> {
+        let mut buffer = [0u16; 85];
+        let len = unsafe {
+            LCIDToLocaleName(GetUserDefaultUILanguage() as u32, Some(&mut buffer), LOCALE_ALLOW_NEUTRAL_NAMES)
+        };
+        (len > 1).then(|| String::from_utf16_lossy(&buffer[..len as usize - 1]))
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use std::sync::Mutex;
+
+    static SAVED: Mutex<Option<String>> = Mutex::new(None);
+
+    pub fn saved() -> Option<String> {
+        SAVED.lock().unwrap().clone()
+    }
+
+    pub fn save(code: &str) {
+        *SAVED.lock().unwrap() = Some(code.to_string());
+    }
+
+    pub fn system() -> Option<String> {
+        std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).ok()
+    }
+}
+
+/// Every user-visible text. `{}` marks are filled in order with [`fill`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Strings {
+    pub pc_name: &'static str,
+    pub other_program: &'static str,
+    pub language: &'static str,
+    // Main window
+    pub live_pose: &'static str,
+    pub source_phone: &'static str,
+    pub source_game: &'static str,
+    pub flow: &'static str,
+    pub per_second: &'static str,
+    pub data_flow: &'static str,
+    pub hud_telemetry: &'static str,
+    pub phone: &'static str,
+    pub autostart: &'static str,
+    pub autostart_desc: &'static str,
+    pub log_file: &'static str,
+    pub clear: &'static str,
+    pub cleared: &'static str,
+    pub pair_phone: &'static str,
+    pub why_not_working: &'static str,
+    pub hide_to_tray: &'static str,
+    pub status_tracking: &'static str,
+    pub status_no_face: &'static str,
+    pub status_waiting: &'static str,
+    pub status_taken: &'static str,
+    pub this_pc: &'static str,
+    pub press_start_at: &'static str,
+    pub taken_sub: &'static str,
+    pub center: &'static str,
+    pub centered: &'static str,
+    pub phone_not_connected: &'static str,
+    pub connected: &'static str,
+    pub not_connected: &'static str,
+    pub never_connected: &'static str,
+    pub last_connection_now: &'static str,
+    pub last_connection_minutes: &'static str,
+    pub game_data: &'static str,
+    pub no_game_data: &'static str,
+    pub no_game_data_sub: &'static str,
+    pub kmh: &'static str,
+    pub limit: &'static str,
+    pub no_limit: &'static str,
+    pub hop_no_face: &'static str,
+    pub hop_waiting: &'static str,
+    pub hop_game: &'static str,
+    pub hop_server: &'static str,
+    pub hop_running: &'static str,
+    pub hop_reading: &'static str,
+    pub hop_closed: &'static str,
+    pub hop_taken: &'static str,
+    // Pairing window
+    pub pairing_title: &'static str,
+    pub scan_title: &'static str,
+    pub scan_body: &'static str,
+    pub waiting_for_phone: &'static str,
+    pub pairing_auto_close: &'static str,
+    pub qr_failed: &'static str,
+    // Diagnostics window
+    pub recheck: &'static str,
+    pub fix: &'static str,
+    pub fix_failed: &'static str,
+    pub problems_found: &'static str,
+    pub no_problems: &'static str,
+    // Tray
+    pub tray_open: &'static str,
+    pub tray_pair: &'static str,
+    pub tray_quit: &'static str,
+    pub phone_connected: &'static str,
+    pub receiving_pose: &'static str,
+    pub searching_face: &'static str,
+    pub press_start: &'static str,
+    pub game_on_other: &'static str,
+    // Diagnostic checks
+    pub d_redirect: &'static str,
+    pub d_redirect_missing: &'static str,
+    pub d_redirect_no_slash: &'static str,
+    pub d_redirect_other: &'static str,
+    pub d_redirect_no_file: &'static str,
+    pub d_redirect_ok: &'static str,
+    pub d_dll_ok: &'static str,
+    pub d_dll_missing: &'static str,
+    pub d_ets2: &'static str,
+    pub d_ats: &'static str,
+    pub d_cfg_missing: &'static str,
+    pub d_cfg_off: &'static str,
+    pub d_cfg_unreadable: &'static str,
+    pub d_firewall: &'static str,
+    pub d_firewall_ok: &'static str,
+    pub d_packets: &'static str,
+    pub d_packets_ok: &'static str,
+    pub d_packets_none: &'static str,
+    pub d_hud: &'static str,
+    pub d_hud_ok: &'static str,
+    pub d_hud_none: &'static str,
+}
+
+pub static TR: Strings = Strings {
+    pc_name: "Masaüstü PC",
+    other_program: "başka bir program",
+    language: "Dil",
+    live_pose: "Canlı poz",
+    source_phone: "Telefondan gelen",
+    source_game: "Oyuna giden",
+    flow: "Akış",
+    per_second: "{} p/sn",
+    data_flow: "Veri akışı",
+    hud_telemetry: "HUD telemetrisi",
+    phone: "Telefon",
+    autostart: "Windows ile başlat",
+    autostart_desc: "Oturum açılınca tepside sessizce başlar",
+    log_file: "Günlük dosyası",
+    clear: "Temizle",
+    cleared: "Temizlendi",
+    pair_phone: "Telefon eşleştir",
+    why_not_working: "Neden çalışmıyor?",
+    hide_to_tray: "Tepsiye küçült",
+    status_tracking: "Telefon bağlı · Poz alınıyor",
+    status_no_face: "Telefon bağlı · Yüz aranıyor",
+    status_waiting: "Telefon bekleniyor",
+    status_taken: "Oyun şu an {} kullanıyor",
+    this_pc: "bu PC {}",
+    press_start_at: "Telefonda Başlat'a basın · {}",
+    taken_sub: "{} kapatılınca LookAhead çıkışı kendiliğinden geri alır",
+    center: "Merkezle",
+    centered: "Merkezlendi",
+    phone_not_connected: "Telefon bağlı değil",
+    connected: "Bağlı",
+    not_connected: "Bağlı değil",
+    never_connected: "Henüz bağlanmadı",
+    last_connection_now: "Son bağlantı: şimdi",
+    last_connection_minutes: "Son bağlantı: {} dk önce",
+    game_data: "Oyun verisi geliyor",
+    no_game_data: "Oyun verisi yok",
+    no_game_data_sub: "Oyun kapalı veya eklenti kurulu değil",
+    kmh: "km/saat",
+    limit: "limit {}",
+    no_limit: "limitsiz yol",
+    hop_no_face: "yüz yok",
+    hop_waiting: "bekleniyor",
+    hop_game: "Oyun",
+    hop_server: "Sunucu",
+    hop_running: "çalışıyor",
+    hop_reading: "TrackIR okunuyor",
+    hop_closed: "kapalı",
+    hop_taken: "{} kullanıyor",
+    pairing_title: "Telefonu eşleştir",
+    scan_title: "Telefonla bu kodu okut",
+    scan_body: "LookAhead uygulamasında \"Bağla\"ya dokun ve kamerayı bu koda tut.",
+    waiting_for_phone: "Telefon bekleniyor…",
+    pairing_auto_close: "Telefon bağlanınca bu pencere kendiliğinden kapanır.",
+    qr_failed: "QR oluşturulamadı",
+    recheck: "Yeniden kontrol et",
+    fix: "Düzelt",
+    fix_failed: "Düzeltilemedi: {}",
+    problems_found: "{} sorun bulundu",
+    no_problems: "Sorun bulunmadı",
+    tray_open: "Pencereyi aç",
+    tray_pair: "Eşleştir (QR göster)",
+    tray_quit: "Çık",
+    phone_connected: "Telefon bağlı",
+    receiving_pose: "Poz alınıyor",
+    searching_face: "Yüz aranıyor",
+    press_start: "Telefonda Başlat'a basın",
+    game_on_other: "Oyun başka programda",
+    d_redirect: "TrackIR yönlendirmesi",
+    d_redirect_missing: "Kayıt defterinde yönlendirme yok.",
+    d_redirect_no_slash: "Yol '\\' ile bitmiyor, oyun '{}' dosyasını arıyor.",
+    d_redirect_other: "Oyun şu an {} kullanıyor: {}",
+    d_redirect_no_file: "Oyunun yükleyeceği dosya yok: {}",
+    d_redirect_ok: "Kayıt defteri LookAhead klasörünü gösteriyor",
+    d_dll_ok: "Dosya sunucunun yanında",
+    d_dll_missing: "Eksik: {}. Kurulumu yeniden çalıştırın.",
+    d_ets2: "ETS2 TrackIR ayarı",
+    d_ats: "ATS TrackIR ayarı",
+    d_cfg_missing: "Ayar dosyası yok; oyun kurulu değilse sorun değil",
+    d_cfg_off: "config.cfg içinde g_trackir açık değil. Oyun kapalıyken düzeltin.",
+    d_cfg_unreadable: "Ayar dosyası okunamadı.",
+    d_firewall: "Güvenlik duvarı",
+    d_firewall_ok: "UDP/TCP 4242 dinleniyor. Telefon ve PC aynı Wi-Fi ağında olmalı.",
+    d_packets: "Telefondan paket",
+    d_packets_ok: "Son saniyede {} paket",
+    d_packets_none: "Paket gelmiyor. Telefonda Başlat'a basıldığından emin olun.",
+    d_hud: "HUD telemetri eklentisi",
+    d_hud_ok: "Oyun verisi geliyor",
+    d_hud_none: "Oyun verisi yok. Oyun açıksa eklenti kurulu değildir: kurulumu oyun kapalıyken yeniden çalıştırıp HUD eklentisini seçin.",
+};
+
+pub static EN: Strings = Strings {
+    pc_name: "Desktop PC",
+    other_program: "another program",
+    language: "Language",
+    live_pose: "Live pose",
+    source_phone: "From phone",
+    source_game: "To game",
+    flow: "Stream",
+    per_second: "{} pkt/s",
+    data_flow: "Data flow",
+    hud_telemetry: "HUD telemetry",
+    phone: "Phone",
+    autostart: "Start with Windows",
+    autostart_desc: "Starts quietly in the tray when you sign in",
+    log_file: "Log file",
+    clear: "Clear",
+    cleared: "Cleared",
+    pair_phone: "Pair phone",
+    why_not_working: "Why isn't it working?",
+    hide_to_tray: "Hide to tray",
+    status_tracking: "Phone connected · Receiving pose",
+    status_no_face: "Phone connected · Looking for face",
+    status_waiting: "Waiting for phone",
+    status_taken: "The game is using {} right now",
+    this_pc: "this PC {}",
+    press_start_at: "Press Start on the phone · {}",
+    taken_sub: "LookAhead takes the output back automatically when {} is closed",
+    center: "Center",
+    centered: "Centered",
+    phone_not_connected: "Phone not connected",
+    connected: "Connected",
+    not_connected: "Not connected",
+    never_connected: "Not connected yet",
+    last_connection_now: "Last connection: just now",
+    last_connection_minutes: "Last connection: {} min ago",
+    game_data: "Receiving game data",
+    no_game_data: "No game data",
+    no_game_data_sub: "Game closed or plugin not installed",
+    kmh: "km/h",
+    limit: "limit {}",
+    no_limit: "no speed limit",
+    hop_no_face: "no face",
+    hop_waiting: "waiting",
+    hop_game: "Game",
+    hop_server: "Server",
+    hop_running: "running",
+    hop_reading: "reading TrackIR",
+    hop_closed: "closed",
+    hop_taken: "using {}",
+    pairing_title: "Pair phone",
+    scan_title: "Scan this code with your phone",
+    scan_body: "In the LookAhead app, tap \"Connect\" and point the camera at this code.",
+    waiting_for_phone: "Waiting for phone…",
+    pairing_auto_close: "This window closes by itself once the phone connects.",
+    qr_failed: "Could not create QR code",
+    recheck: "Check again",
+    fix: "Fix",
+    fix_failed: "Could not fix: {}",
+    problems_found: "{} problem(s) found",
+    no_problems: "No problems found",
+    tray_open: "Open window",
+    tray_pair: "Pair (show QR)",
+    tray_quit: "Quit",
+    phone_connected: "Phone connected",
+    receiving_pose: "Receiving pose",
+    searching_face: "Looking for face",
+    press_start: "Press Start on the phone",
+    game_on_other: "Game uses another program",
+    d_redirect: "TrackIR redirect",
+    d_redirect_missing: "No redirect in the registry.",
+    d_redirect_no_slash: "Path does not end with '\\', the game looks for '{}'.",
+    d_redirect_other: "The game is using {} right now: {}",
+    d_redirect_no_file: "The file the game would load does not exist: {}",
+    d_redirect_ok: "The registry points to the LookAhead folder",
+    d_dll_ok: "File is next to the server",
+    d_dll_missing: "Missing: {}. Run the installer again.",
+    d_ets2: "ETS2 TrackIR setting",
+    d_ats: "ATS TrackIR setting",
+    d_cfg_missing: "No config file; fine if the game is not installed",
+    d_cfg_off: "g_trackir is not enabled in config.cfg. Fix it while the game is closed.",
+    d_cfg_unreadable: "Could not read the config file.",
+    d_firewall: "Firewall",
+    d_firewall_ok: "Listening on UDP/TCP 4242. Phone and PC must be on the same Wi-Fi.",
+    d_packets: "Packets from phone",
+    d_packets_ok: "{} packets in the last second",
+    d_packets_none: "No packets. Make sure Start was pressed on the phone.",
+    d_hud: "HUD telemetry plugin",
+    d_hud_ok: "Receiving game data",
+    d_hud_none: "No game data. If the game is running, the plugin is not installed: close the game, run the installer again and select the HUD plugin.",
+};
+
+pub static FR: Strings = Strings {
+    pc_name: "PC de bureau",
+    other_program: "un autre programme",
+    language: "Langue",
+    live_pose: "Pose en direct",
+    source_phone: "Du téléphone",
+    source_game: "Vers le jeu",
+    flow: "Flux",
+    per_second: "{} paq/s",
+    data_flow: "Flux de données",
+    hud_telemetry: "Télémétrie HUD",
+    phone: "Téléphone",
+    autostart: "Lancer avec Windows",
+    autostart_desc: "Démarre discrètement dans la zone de notification à l'ouverture de session",
+    log_file: "Fichier journal",
+    clear: "Vider",
+    cleared: "Vidé",
+    pair_phone: "Associer le téléphone",
+    why_not_working: "Pourquoi ça ne marche pas ?",
+    hide_to_tray: "Réduire dans la barre",
+    status_tracking: "Téléphone connecté · Pose reçue",
+    status_no_face: "Téléphone connecté · Recherche du visage",
+    status_waiting: "En attente du téléphone",
+    status_taken: "Le jeu utilise actuellement {}",
+    this_pc: "ce PC {}",
+    press_start_at: "Appuyez sur Démarrer sur le téléphone · {}",
+    taken_sub: "LookAhead reprend la sortie automatiquement à la fermeture de {}",
+    center: "Centrer",
+    centered: "Centré",
+    phone_not_connected: "Téléphone non connecté",
+    connected: "Connecté",
+    not_connected: "Non connecté",
+    never_connected: "Pas encore connecté",
+    last_connection_now: "Dernière connexion : à l'instant",
+    last_connection_minutes: "Dernière connexion : il y a {} min",
+    game_data: "Données du jeu reçues",
+    no_game_data: "Aucune donnée du jeu",
+    no_game_data_sub: "Jeu fermé ou plugin non installé",
+    kmh: "km/h",
+    limit: "limite {}",
+    no_limit: "pas de limite",
+    hop_no_face: "pas de visage",
+    hop_waiting: "en attente",
+    hop_game: "Jeu",
+    hop_server: "Serveur",
+    hop_running: "actif",
+    hop_reading: "lit TrackIR",
+    hop_closed: "fermé",
+    hop_taken: "utilise {}",
+    pairing_title: "Associer le téléphone",
+    scan_title: "Scannez ce code avec votre téléphone",
+    scan_body: "Dans l'application LookAhead, touchez « Connecter » et visez ce code avec l'appareil photo.",
+    waiting_for_phone: "En attente du téléphone…",
+    pairing_auto_close: "Cette fenêtre se ferme d'elle-même une fois le téléphone connecté.",
+    qr_failed: "Impossible de créer le code QR",
+    recheck: "Vérifier à nouveau",
+    fix: "Corriger",
+    fix_failed: "Correction impossible : {}",
+    problems_found: "{} problème(s) trouvé(s)",
+    no_problems: "Aucun problème trouvé",
+    tray_open: "Ouvrir la fenêtre",
+    tray_pair: "Associer (afficher le QR)",
+    tray_quit: "Quitter",
+    phone_connected: "Téléphone connecté",
+    receiving_pose: "Pose reçue",
+    searching_face: "Recherche du visage",
+    press_start: "Appuyez sur Démarrer sur le téléphone",
+    game_on_other: "Le jeu utilise un autre programme",
+    d_redirect: "Redirection TrackIR",
+    d_redirect_missing: "Aucune redirection dans le registre.",
+    d_redirect_no_slash: "Le chemin ne se termine pas par '\\', le jeu cherche '{}'.",
+    d_redirect_other: "Le jeu utilise actuellement {} : {}",
+    d_redirect_no_file: "Le fichier que le jeu chargerait n'existe pas : {}",
+    d_redirect_ok: "Le registre pointe vers le dossier LookAhead",
+    d_dll_ok: "Le fichier est à côté du serveur",
+    d_dll_missing: "Manquant : {}. Relancez l'installation.",
+    d_ets2: "Réglage TrackIR d'ETS2",
+    d_ats: "Réglage TrackIR d'ATS",
+    d_cfg_missing: "Pas de fichier de configuration ; normal si le jeu n'est pas installé",
+    d_cfg_off: "g_trackir n'est pas activé dans config.cfg. Corrigez-le jeu fermé.",
+    d_cfg_unreadable: "Impossible de lire le fichier de configuration.",
+    d_firewall: "Pare-feu",
+    d_firewall_ok: "Écoute sur UDP/TCP 4242. Le téléphone et le PC doivent être sur le même Wi-Fi.",
+    d_packets: "Paquets du téléphone",
+    d_packets_ok: "{} paquets dans la dernière seconde",
+    d_packets_none: "Aucun paquet. Vérifiez que Démarrer a été touché sur le téléphone.",
+    d_hud: "Plugin de télémétrie HUD",
+    d_hud_ok: "Données du jeu reçues",
+    d_hud_none: "Aucune donnée du jeu. Si le jeu est lancé, le plugin n'est pas installé : fermez le jeu, relancez l'installation et cochez le plugin HUD.",
+};
+
+pub static DE: Strings = Strings {
+    pc_name: "Desktop-PC",
+    other_program: "ein anderes Programm",
+    language: "Sprache",
+    live_pose: "Live-Pose",
+    source_phone: "Vom Handy",
+    source_game: "An das Spiel",
+    flow: "Datenstrom",
+    per_second: "{} Pak./s",
+    data_flow: "Datenfluss",
+    hud_telemetry: "HUD-Telemetrie",
+    phone: "Handy",
+    autostart: "Mit Windows starten",
+    autostart_desc: "Startet bei der Anmeldung unauffällig im Infobereich",
+    log_file: "Protokolldatei",
+    clear: "Leeren",
+    cleared: "Geleert",
+    pair_phone: "Handy koppeln",
+    why_not_working: "Warum funktioniert es nicht?",
+    hide_to_tray: "In den Infobereich",
+    status_tracking: "Handy verbunden · Pose wird empfangen",
+    status_no_face: "Handy verbunden · Gesicht wird gesucht",
+    status_waiting: "Warte auf Handy",
+    status_taken: "Das Spiel nutzt gerade {}",
+    this_pc: "dieser PC {}",
+    press_start_at: "Auf dem Handy Start drücken · {}",
+    taken_sub: "LookAhead übernimmt die Ausgabe automatisch, sobald {} geschlossen wird",
+    center: "Zentrieren",
+    centered: "Zentriert",
+    phone_not_connected: "Handy nicht verbunden",
+    connected: "Verbunden",
+    not_connected: "Nicht verbunden",
+    never_connected: "Noch nicht verbunden",
+    last_connection_now: "Letzte Verbindung: gerade eben",
+    last_connection_minutes: "Letzte Verbindung: vor {} Min.",
+    game_data: "Spieldaten kommen an",
+    no_game_data: "Keine Spieldaten",
+    no_game_data_sub: "Spiel geschlossen oder Plugin nicht installiert",
+    kmh: "km/h",
+    limit: "Limit {}",
+    no_limit: "kein Tempolimit",
+    hop_no_face: "kein Gesicht",
+    hop_waiting: "wartet",
+    hop_game: "Spiel",
+    hop_server: "Server",
+    hop_running: "läuft",
+    hop_reading: "liest TrackIR",
+    hop_closed: "geschlossen",
+    hop_taken: "nutzt {}",
+    pairing_title: "Handy koppeln",
+    scan_title: "Diesen Code mit dem Handy scannen",
+    scan_body: "Tippe in der LookAhead-App auf „Verbinden“ und richte die Kamera auf diesen Code.",
+    waiting_for_phone: "Warte auf Handy…",
+    pairing_auto_close: "Dieses Fenster schließt sich, sobald das Handy verbunden ist.",
+    qr_failed: "QR-Code konnte nicht erstellt werden",
+    recheck: "Erneut prüfen",
+    fix: "Beheben",
+    fix_failed: "Konnte nicht behoben werden: {}",
+    problems_found: "{} Problem(e) gefunden",
+    no_problems: "Keine Probleme gefunden",
+    tray_open: "Fenster öffnen",
+    tray_pair: "Koppeln (QR anzeigen)",
+    tray_quit: "Beenden",
+    phone_connected: "Handy verbunden",
+    receiving_pose: "Pose wird empfangen",
+    searching_face: "Gesicht wird gesucht",
+    press_start: "Auf dem Handy Start drücken",
+    game_on_other: "Spiel nutzt ein anderes Programm",
+    d_redirect: "TrackIR-Umleitung",
+    d_redirect_missing: "Keine Umleitung in der Registrierung.",
+    d_redirect_no_slash: "Der Pfad endet nicht mit '\\', das Spiel sucht '{}'.",
+    d_redirect_other: "Das Spiel nutzt gerade {}: {}",
+    d_redirect_no_file: "Die Datei, die das Spiel laden würde, fehlt: {}",
+    d_redirect_ok: "Die Registrierung zeigt auf den LookAhead-Ordner",
+    d_dll_ok: "Datei liegt neben dem Server",
+    d_dll_missing: "Fehlt: {}. Installation erneut ausführen.",
+    d_ets2: "ETS2-TrackIR-Einstellung",
+    d_ats: "ATS-TrackIR-Einstellung",
+    d_cfg_missing: "Keine Konfigurationsdatei; kein Problem, wenn das Spiel nicht installiert ist",
+    d_cfg_off: "g_trackir ist in config.cfg nicht aktiviert. Bei geschlossenem Spiel beheben.",
+    d_cfg_unreadable: "Konfigurationsdatei konnte nicht gelesen werden.",
+    d_firewall: "Firewall",
+    d_firewall_ok: "Lauscht auf UDP/TCP 4242. Handy und PC müssen im selben WLAN sein.",
+    d_packets: "Pakete vom Handy",
+    d_packets_ok: "{} Pakete in der letzten Sekunde",
+    d_packets_none: "Keine Pakete. Prüfe, ob auf dem Handy Start gedrückt wurde.",
+    d_hud: "HUD-Telemetrie-Plugin",
+    d_hud_ok: "Spieldaten kommen an",
+    d_hud_none: "Keine Spieldaten. Läuft das Spiel, ist das Plugin nicht installiert: Spiel schließen, Installation erneut ausführen und das HUD-Plugin auswählen.",
+};
+
+pub static ES: Strings = Strings {
+    pc_name: "PC de escritorio",
+    other_program: "otro programa",
+    language: "Idioma",
+    live_pose: "Pose en directo",
+    source_phone: "Del teléfono",
+    source_game: "Al juego",
+    flow: "Flujo",
+    per_second: "{} paq/s",
+    data_flow: "Flujo de datos",
+    hud_telemetry: "Telemetría HUD",
+    phone: "Teléfono",
+    autostart: "Iniciar con Windows",
+    autostart_desc: "Se inicia en silencio en la bandeja al iniciar sesión",
+    log_file: "Archivo de registro",
+    clear: "Vaciar",
+    cleared: "Vaciado",
+    pair_phone: "Vincular teléfono",
+    why_not_working: "¿Por qué no funciona?",
+    hide_to_tray: "Ocultar en la bandeja",
+    status_tracking: "Teléfono conectado · Recibiendo pose",
+    status_no_face: "Teléfono conectado · Buscando la cara",
+    status_waiting: "Esperando el teléfono",
+    status_taken: "El juego está usando {} ahora",
+    this_pc: "este PC {}",
+    press_start_at: "Pulsa Iniciar en el teléfono · {}",
+    taken_sub: "LookAhead recupera la salida automáticamente al cerrar {}",
+    center: "Centrar",
+    centered: "Centrado",
+    phone_not_connected: "Teléfono no conectado",
+    connected: "Conectado",
+    not_connected: "No conectado",
+    never_connected: "Aún no conectado",
+    last_connection_now: "Última conexión: ahora mismo",
+    last_connection_minutes: "Última conexión: hace {} min",
+    game_data: "Llegan datos del juego",
+    no_game_data: "Sin datos del juego",
+    no_game_data_sub: "Juego cerrado o plugin no instalado",
+    kmh: "km/h",
+    limit: "límite {}",
+    no_limit: "sin límite",
+    hop_no_face: "sin cara",
+    hop_waiting: "esperando",
+    hop_game: "Juego",
+    hop_server: "Servidor",
+    hop_running: "en marcha",
+    hop_reading: "leyendo TrackIR",
+    hop_closed: "cerrado",
+    hop_taken: "usa {}",
+    pairing_title: "Vincular teléfono",
+    scan_title: "Escanea este código con el teléfono",
+    scan_body: "En la app LookAhead, toca «Conectar» y apunta la cámara a este código.",
+    waiting_for_phone: "Esperando el teléfono…",
+    pairing_auto_close: "Esta ventana se cierra sola cuando el teléfono se conecta.",
+    qr_failed: "No se pudo crear el código QR",
+    recheck: "Comprobar de nuevo",
+    fix: "Corregir",
+    fix_failed: "No se pudo corregir: {}",
+    problems_found: "{} problema(s) encontrado(s)",
+    no_problems: "No se encontraron problemas",
+    tray_open: "Abrir ventana",
+    tray_pair: "Vincular (mostrar QR)",
+    tray_quit: "Salir",
+    phone_connected: "Teléfono conectado",
+    receiving_pose: "Recibiendo pose",
+    searching_face: "Buscando la cara",
+    press_start: "Pulsa Iniciar en el teléfono",
+    game_on_other: "El juego usa otro programa",
+    d_redirect: "Redirección de TrackIR",
+    d_redirect_missing: "No hay redirección en el registro.",
+    d_redirect_no_slash: "La ruta no termina en '\\', el juego busca '{}'.",
+    d_redirect_other: "El juego está usando {} ahora: {}",
+    d_redirect_no_file: "No existe el archivo que cargaría el juego: {}",
+    d_redirect_ok: "El registro apunta a la carpeta de LookAhead",
+    d_dll_ok: "El archivo está junto al servidor",
+    d_dll_missing: "Falta: {}. Vuelve a ejecutar el instalador.",
+    d_ets2: "Ajuste TrackIR de ETS2",
+    d_ats: "Ajuste TrackIR de ATS",
+    d_cfg_missing: "No hay archivo de configuración; normal si el juego no está instalado",
+    d_cfg_off: "g_trackir no está activado en config.cfg. Corrígelo con el juego cerrado.",
+    d_cfg_unreadable: "No se pudo leer el archivo de configuración.",
+    d_firewall: "Cortafuegos",
+    d_firewall_ok: "Escuchando en UDP/TCP 4242. El teléfono y el PC deben estar en la misma Wi-Fi.",
+    d_packets: "Paquetes del teléfono",
+    d_packets_ok: "{} paquetes en el último segundo",
+    d_packets_none: "No llegan paquetes. Comprueba que se pulsó Iniciar en el teléfono.",
+    d_hud: "Plugin de telemetría HUD",
+    d_hud_ok: "Llegan datos del juego",
+    d_hud_none: "Sin datos del juego. Si el juego está abierto, el plugin no está instalado: cierra el juego, vuelve a ejecutar el instalador y marca el plugin HUD.",
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_placeholders_in_order() {
+        assert_eq!(fill("{} / {}", &[&1, &"a"]), "1 / a");
+        assert_eq!(fill("no args {}", &[]), "no args {}");
+    }
+
+    #[test]
+    fn parses_locale_codes() {
+        assert_eq!(Lang::from_code("tr-TR"), Some(Lang::Tr));
+        assert_eq!(Lang::from_code("de_DE.UTF-8"), Some(Lang::De));
+        assert_eq!(Lang::from_code("it-IT"), None);
+    }
+
+    #[test]
+    fn every_language_keeps_the_same_placeholders() {
+        let count = |s: &str| s.matches("{}").count();
+        for lang in Lang::ALL {
+            let (a, b) = (&TR, lang.strings());
+            for (x, y) in [
+                (a.per_second, b.per_second),
+                (a.status_taken, b.status_taken),
+                (a.this_pc, b.this_pc),
+                (a.press_start_at, b.press_start_at),
+                (a.taken_sub, b.taken_sub),
+                (a.last_connection_minutes, b.last_connection_minutes),
+                (a.limit, b.limit),
+                (a.hop_taken, b.hop_taken),
+                (a.fix_failed, b.fix_failed),
+                (a.problems_found, b.problems_found),
+                (a.d_redirect_no_slash, b.d_redirect_no_slash),
+                (a.d_redirect_other, b.d_redirect_other),
+                (a.d_redirect_no_file, b.d_redirect_no_file),
+                (a.d_dll_missing, b.d_dll_missing),
+                (a.d_packets_ok, b.d_packets_ok),
+            ] {
+                assert_eq!(count(x), count(y), "{:?}: {y}", lang);
+            }
+        }
+    }
+}

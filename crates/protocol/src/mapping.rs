@@ -59,25 +59,25 @@ impl PoseMapper {
     }
 
     /// Handles timeout behavior:
-    /// < 500ms: holds last pose
+    /// < 500ms: None — live packets own the output, keep it untouched
     /// 500ms - 2000ms: smoothly lerps back to 0 (center)
     /// > 2000ms: 0 (center)
-    pub fn get_interpolated_pose(&mut self) -> (f32, f32, f32) {
+    pub fn get_interpolated_pose(&mut self) -> Option<(f32, f32, f32)> {
         let last_time = match self.last_pose_time {
             Some(t) => t,
-            None => return (0.0, 0.0, 0.0),
+            None => return Some((0.0, 0.0, 0.0)),
         };
 
         let elapsed_ms = last_time.elapsed().as_millis();
-        if elapsed_ms < 500 {
-            (self.last_yaw, self.last_pitch, self.last_roll)
+        Some(if elapsed_ms < 500 {
+            return None;
         } else if elapsed_ms < 2000 {
             // Smooth lerp factor 1.0 -> 0.0
             let t = 1.0 - ((elapsed_ms - 500) as f32 / 1500.0).clamp(0.0, 1.0);
             (self.last_yaw * t, self.last_pitch * t, self.last_roll * t)
         } else {
             (0.0, 0.0, 0.0)
-        }
+        })
     }
 
     pub fn reset_center(&mut self) {

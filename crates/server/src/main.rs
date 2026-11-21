@@ -1,74 +1,155 @@
+// Release builds on Windows have no console; the window and tray are the UI.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod autostart;
 mod diagnostics;
+mod i18n;
+mod icon;
+mod logfile;
 mod mdns;
+mod output;
 mod pipeline;
 mod qr;
 mod shm_writer;
+mod state;
 mod tcp;
+mod telemetry;
 mod tray;
 mod udp;
+mod ui;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use mdns::MdnsBroadcaster;
+use output::OutputOwner;
 use pipeline::PosePipeline;
 use shm_writer::SharedMemoryWriter;
+use state::ServerHandle;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tcp::TcpControlServer;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tray::TrayManager;
 use udp::UdpReceiver;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::INFO.into()),
-        )
-        .init();
+const PORT: u16 = 4242;
 
+/// Things to undo before the process exits (from the tray "Çık" or closing the window off Windows).
+pub struct Cleanup {
+    dummy_trackir: Mutex<Option<std::process::Child>>,
+    mdns: Mutex<Option<MdnsBroadcaster>>,
+}
+
+impl Cleanup {
+    pub fn shutdown(&self) {
+        if let Some(mut child) = self.dummy_trackir.lock().unwrap().take() {
+            let _ = child.kill();
+        }
+        if let Some(broadcaster) = self.mdns.lock().unwrap().take() {
+            broadcaster.unregister();
+        }
+    }
+}
+
+/// TEST BUILD — expires 2026-12-21. Remove before production release.
+const EXPIRY: (i32, u32, u32) = (2026, 12, 21);
+
+fn check_expiry() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    // Days since epoch for a given (year, month, day) — no external crate needed.
+    fn days(y: i32, m: u32, d: u32) -> i64 {
+        // Rata Die algorithm
+        let m = m as i32; let d = d as i32;
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400) as i64;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as i64 + 2) / 5 + d as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era as i64 * 146097 + doe - 719468
+    }
+    let now_days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64 / 86400;
+    let exp_days = days(EXPIRY.0, EXPIRY.1, EXPIRY.2);
+    if now_days >= exp_days {
+        eprintln!("Bu test derlemesinin süresi dolmuştur. Lütfen güncel sürümü kullanın.");
+        std::process::exit(1);
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    check_expiry();
+    init_logging();
+    i18n::init();
+
+    #[cfg(windows)]
+    if tray::already_running() {
+        return Ok(());
+    }
+
+    let start_hidden = std::env::args().any(|a| a == autostart::TRAY_ARG);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (handle, cleanup) = runtime.block_on(start_services())?;
+    // Network tasks keep running on the runtime's worker threads while the UI owns the main thread.
+    let result = ui::run(handle, Arc::clone(&cleanup), start_hidden);
+    cleanup.shutdown();
+    drop(runtime);
+    result
+}
+
+async fn start_services() -> anyhow::Result<(Arc<ServerHandle>, Arc<Cleanup>)> {
     tracing::info!("Starting LookAhead PC Server...");
 
-    // 1. Detect local IPv4 address
     let local_ip = local_ip_address::local_ip()
         .map(|ip| ip.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
-    let port = 4242;
 
-    // 2. Generate session auth key
-    let auth_key = Arc::new(tokio::sync::RwLock::new("lookahead_sec_key_2026".to_string()));
+    // Fresh 256-bit key for this server session, encoded for the QR URI.
+    let mut key_bytes = [0u8; 32];
+    getrandom::getrandom(&mut key_bytes)
+        .map_err(|e| anyhow::anyhow!("system random source failed: {e:?}"))?;
+    let key = URL_SAFE_NO_PAD.encode(key_bytes);
+    let pairing_url = qr::pairing_url(&local_ip, PORT, &key, i18n::s().pc_name);
+    let auth_key = Arc::new(tokio::sync::RwLock::new(key));
 
-    // 3. Initialize Shared Memory Writer
     let shm_writer = SharedMemoryWriter::new()?;
-
-    // 4. Initialize Pose Pipeline
+    // Like opentrack, keep a dummy TrackIR.exe running — some games check for it.
+    let dummy_trackir = spawn_dummy_trackir();
     let pipeline = PosePipeline::new(shm_writer);
 
-    // 5. Broadcast via mDNS
+    let output = Arc::new(Mutex::new(OutputOwner::Ours));
+    output::spawn_watcher(Arc::clone(&output));
+
+    let handle = ServerHandle::new(
+        Arc::clone(&pipeline),
+        telemetry::spawn_poller(),
+        output,
+        local_ip.clone(),
+        PORT,
+        pairing_url,
+    );
+
     let mdns = MdnsBroadcaster::new().ok();
     if let Some(ref broadcaster) = mdns {
-        let _ = broadcaster.register("LookAheadPC", &local_ip, port);
+        let _ = broadcaster.register("LookAheadPC", &local_ip, PORT);
     }
 
-    // 6. Spawn UDP Receiver
-    let udp_addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
+    let addr: SocketAddr = format!("0.0.0.0:{PORT}").parse()?;
     let udp_receiver = UdpReceiver::new(Arc::clone(&pipeline), Arc::clone(&auth_key));
     tokio::spawn(async move {
-        if let Err(e) = udp_receiver.run(udp_addr).await {
+        if let Err(e) = udp_receiver.run(addr).await {
             tracing::error!("UDP Receiver error: {}", e);
         }
     });
 
-    // 7. Spawn TCP Control Server
-    let tcp_addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
-    let tcp_server = TcpControlServer::new(Arc::clone(&pipeline), Arc::clone(&auth_key));
+    let tcp_server = TcpControlServer::new(Arc::clone(&handle), auth_key);
     tokio::spawn(async move {
-        if let Err(e) = tcp_server.run(tcp_addr).await {
+        if let Err(e) = tcp_server.run(addr).await {
             tracing::error!("TCP Server error: {}", e);
         }
     });
 
-    // 8. Background timer for timeout lerping (smoothly returning to center on disconnect)
+    // Smoothly return to center when the phone stops sending.
     let pipeline_ticker = Arc::clone(&pipeline);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
@@ -78,7 +159,6 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // 9. Stats ticker (1 Hz)
     let pipeline_stats = Arc::clone(&pipeline);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -88,49 +168,44 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // 10. Tray Menu Dashboard
-    let tray_manager = Arc::new(TrayManager::new(
-        Arc::clone(&pipeline),
-        Arc::clone(&auth_key),
-        local_ip,
-        port,
-    ));
+    let cleanup = Arc::new(Cleanup {
+        dummy_trackir: Mutex::new(dummy_trackir),
+        mdns: Mutex::new(mdns),
+    });
+    Ok((handle, cleanup))
+}
 
-    tray_manager.print_status_banner().await;
+/// Debug builds log to the console; release builds (no console on Windows) to a file next to the data.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into());
+    if cfg!(debug_assertions) {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+        return;
+    }
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("LookAhead"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    match logfile::open(dir.join("server.log")) {
+        Ok(writer) => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .init(),
+        Err(_) => tracing_subscriber::fmt().with_env_filter(filter).init(),
+    }
+}
 
-    // Interactive CLI reader for Tray actions
-    let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin).lines();
-
-    while let Ok(Some(line)) = reader.next_line().await {
-        match line.trim() {
-            "1" => {
-                tray_manager.show_qr().await;
-            }
-            "2" => {
-                tray_manager.center().await;
-            }
-            "3" => {
-                tray_manager.claim_output();
-            }
-            "4" => {
-                tray_manager.run_diagnostics();
-            }
-            "5" => {
-                tray_manager.toggle_autostart();
-            }
-            "6" | "q" | "exit" => {
-                println!("LookAhead sunucusu kapatılıyor...");
-                if let Some(broadcaster) = mdns {
-                    broadcaster.unregister();
-                }
-                break;
-            }
-            _ => {
-                tray_manager.print_status_banner().await;
-            }
+fn spawn_dummy_trackir() -> Option<std::process::Child> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?.parent()?.join("TrackIR.exe");
+    match std::process::Command::new(&exe).spawn() {
+        Ok(child) => Some(child),
+        Err(error) => {
+            tracing::warn!("Sahte TrackIR.exe başlatılamadı ({}): {}", exe.display(), error);
+            None
         }
     }
-
-    Ok(())
 }
