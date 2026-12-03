@@ -9,6 +9,13 @@ pub const GAME_UNKNOWN: u32 = 0;
 pub const GAME_ETS2: u32 = 1;
 pub const GAME_ATS: u32 = 2;
 
+/// Values of [`TelemetrySharedData::vehicle_class`]. A truck is 0, which is also what a plugin
+/// that predates the field leaves there.
+pub const VEHICLE_TRUCK: u32 = 0;
+pub const VEHICLE_PICKUP: u32 = 1;
+pub const VEHICLE_SUV: u32 = 2;
+pub const VEHICLE_CAR: u32 = 3;
+
 /// All values are SCS SDK units: m/s, meters, seconds, km, minutes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -93,7 +100,11 @@ pub struct TelemetrySharedData {
     /// parking brake, the retarder and deceleration.
     pub light_brake: u32,
 
-    pub _reserved: [u32; 2],
+    /// One of the `VEHICLE_*` values, from the truck configuration's make and model. Carved out of
+    /// the reserved words without a version bump: zero already means what an older plugin writes.
+    pub vehicle_class: u32,
+
+    pub _reserved: [u32; 1],
 }
 
 /// Fixed width of [`TelemetrySharedData::trailer_body_type`], including padding.

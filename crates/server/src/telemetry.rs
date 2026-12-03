@@ -3,6 +3,7 @@
 
 use lookahead_protocol::telemetry::{
     trailer_body_type_str, TelemetrySharedData, GAME_ATS, GAME_ETS2, TELEMETRY_SHM_VERSION,
+    VEHICLE_CAR, VEHICLE_PICKUP, VEHICLE_SUV,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -57,7 +58,7 @@ pub fn format_line(data: Option<&TelemetrySharedData>) -> String {
         _ => "unknown",
     };
     format!(
-        "TELEMETRY active=1 game={} paused={} speed={:.2} limit={:.2} nav_dist={:.0} nav_time={:.0} fuel_range={:.1} gear={} cruise_control={:.2} brake_parking={} brake_retarder={} fuel_warning={} lblinker={} rblinker={} light_lblinker={} light_rblinker={} light_beam_low={} light_beam_high={} light_beacon={} light_reverse={} differential_lock={} lift_axle={} game_time={} rest_stop={} mandatory_break={} wipers={} trailer={} wheel_count={} wheelbase={:.2} world_y={:.1} body_type={} rpm={:.0} rpm_max={:.0} world_x={:.1} world_z={:.1} heading={:.1} local_scale={:.2} hazard={} light_brake={}\n",
+        "TELEMETRY active=1 game={} paused={} speed={:.2} limit={:.2} nav_dist={:.0} nav_time={:.0} fuel_range={:.1} gear={} cruise_control={:.2} brake_parking={} brake_retarder={} fuel_warning={} lblinker={} rblinker={} light_lblinker={} light_rblinker={} light_beam_low={} light_beam_high={} light_beacon={} light_reverse={} differential_lock={} lift_axle={} game_time={} rest_stop={} mandatory_break={} wipers={} trailer={} wheel_count={} wheelbase={:.2} world_y={:.1} body_type={} rpm={:.0} rpm_max={:.0} world_x={:.1} world_z={:.1} heading={:.1} local_scale={:.2} hazard={} light_brake={} vehicle={}\n",
         game,
         d.paused,
         d.speed_mps,
@@ -97,7 +98,17 @@ pub fn format_line(data: Option<&TelemetrySharedData>) -> String {
         d.local_scale,
         d.hazard_warning,
         d.light_brake,
+        vehicle_token(d.vehicle_class),
     )
+}
+
+fn vehicle_token(class: u32) -> &'static str {
+    match class {
+        VEHICLE_PICKUP => "pickup",
+        VEHICLE_SUV => "suv",
+        VEHICLE_CAR => "car",
+        _ => "truck",
+    }
 }
 
 const BODY_TYPE_MAX: usize = 24;
@@ -275,8 +286,14 @@ mod tests {
     fn formats_active_line() {
         assert_eq!(
             format_line(Some(&sample())),
-            "TELEMETRY active=1 game=ets2 paused=0 speed=22.22 limit=25.00 nav_dist=3200 nav_time=720 fuel_range=285.0 gear=12 cruise_control=25.00 brake_parking=0 brake_retarder=2 fuel_warning=1 lblinker=0 rblinker=1 light_lblinker=0 light_rblinker=1 light_beam_low=1 light_beam_high=0 light_beacon=1 light_reverse=0 differential_lock=0 lift_axle=1 game_time=1440 rest_stop=360 mandatory_break=120 wipers=1 trailer=1 wheel_count=6 wheelbase=6.10 world_y=142.3 body_type=curtainside rpm=1451 rpm_max=2500 world_x=-10345.5 world_z=48120.5 heading=270.0 local_scale=19.00 hazard=1 light_brake=1\n"
+            "TELEMETRY active=1 game=ets2 paused=0 speed=22.22 limit=25.00 nav_dist=3200 nav_time=720 fuel_range=285.0 gear=12 cruise_control=25.00 brake_parking=0 brake_retarder=2 fuel_warning=1 lblinker=0 rblinker=1 light_lblinker=0 light_rblinker=1 light_beam_low=1 light_beam_high=0 light_beacon=1 light_reverse=0 differential_lock=0 lift_axle=1 game_time=1440 rest_stop=360 mandatory_break=120 wipers=1 trailer=1 wheel_count=6 wheelbase=6.10 world_y=142.3 body_type=curtainside rpm=1451 rpm_max=2500 world_x=-10345.5 world_z=48120.5 heading=270.0 local_scale=19.00 hazard=1 light_brake=1 vehicle=truck\n"
         );
+    }
+
+    #[test]
+    fn formats_the_vehicle_class() {
+        let line = format_line(Some(&TelemetrySharedData { vehicle_class: VEHICLE_SUV, ..sample() }));
+        assert!(line.ends_with(" vehicle=suv\n"));
     }
 
     #[test]

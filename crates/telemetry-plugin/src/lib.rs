@@ -8,7 +8,7 @@
 
 use lookahead_protocol::telemetry::{
     TelemetrySharedData, GAME_ATS, GAME_ETS2, GAME_UNKNOWN, TELEMETRY_SHM_VERSION,
-    TRAILER_BODY_TYPE_LEN,
+    TRAILER_BODY_TYPE_LEN, VEHICLE_CAR, VEHICLE_PICKUP, VEHICLE_SUV, VEHICLE_TRUCK,
 };
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -57,6 +57,9 @@ const SCS_CONFIG_ID_TRAILER_0: &[u8] = b"trailer.0";
 const SCS_ATTR_WHEELS_COUNT: &[u8] = b"wheels.count";
 const SCS_ATTR_WHEEL_POSITION: &[u8] = b"wheel.position";
 const SCS_ATTR_BODY_TYPE: &[u8] = b"body.type";
+const SCS_ATTR_BRAND_ID: &[u8] = b"brand_id";
+const SCS_ATTR_ID: &[u8] = b"id";
+const SCS_ATTR_NAME: &[u8] = b"name";
 /// `SCS_TELEMETRY_CONFIG_ATTRIBUTE_rpm_limit`, documented as a float on the truck config.
 const SCS_ATTR_RPM_LIMIT: &[u8] = b"rpm.limit";
 /// Upper bound on attribute entries walked per event, so a missing terminator cannot loop forever.
@@ -227,6 +230,9 @@ static BODY_TYPE: Mutex<[u8; TRAILER_BODY_TYPE_LEN]> = Mutex::new([0; TRAILER_BO
 /// `f32` bits of the engine rpm limit (redline) from the truck configuration. 0 = not reported;
 /// never a guessed default, so the phone can hide RPM features entirely.
 static ENGINE_RPM_MAX: AtomicU32 = AtomicU32::new(0);
+static VEHICLE_CLASS: AtomicU32 = AtomicU32::new(VEHICLE_TRUCK);
+/// The game's log function, kept for reporting which vehicle was recognised.
+static GAME_LOG: Mutex<scs_log_t> = Mutex::new(None);
 
 /// Min/max wheel z in vehicle space; the wheelbase is their span.
 #[derive(Default, Clone, Copy)]
@@ -330,6 +336,7 @@ fn snapshot(active: bool) -> TelemetrySharedData {
         truck_wheelbase_m: f32::from_bits(WHEELBASE.load(Ordering::Relaxed)),
         engine_rpm: field_f32(FIELD_ENGINE_RPM),
         engine_rpm_max: f32::from_bits(ENGINE_RPM_MAX.load(Ordering::Relaxed)),
+        vehicle_class: VEHICLE_CLASS.load(Ordering::Relaxed),
         // try_lock: a stale body type for one frame beats stalling the game's frame-end callback.
         trailer_body_type: BODY_TYPE.try_lock().map(|g| *g).unwrap_or_default(),
         ..Default::default()
@@ -443,6 +450,83 @@ unsafe fn parse_truck_config(mut attr: *const scs_named_value_t) -> (u32, WheelA
     (wheel_count, wheels, rpm_limit)
 }
 
+/// Reads a string attribute's value; None for any other type or a NULL pointer. The slice is only
+/// valid during the callback.
+unsafe fn attr_string(a: &scs_named_value_t) -> Option<&[u8]> {
+    if a.value.value_type != SCS_VALUE_TYPE_STRING {
+        return None;
+    }
+    let ptr = std::ptr::read_unaligned(
+        (&a.value as *const scs_value_t as *const u8).add(SCS_VALUE_UNION_OFFSET)
+            as *const *const c_char,
+    );
+    (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_bytes())
+}
+
+/// Who built the vehicle in a truck configuration and what it is called; empty when unreported.
+#[derive(Default, Debug, PartialEq)]
+struct VehicleIdentity {
+    brand_id: String,
+    id: String,
+    name: String,
+}
+
+unsafe fn parse_vehicle_identity(mut attr: *const scs_named_value_t) -> VehicleIdentity {
+    let mut identity = VehicleIdentity::default();
+    for _ in 0..SCS_MAX_CONFIG_ATTRIBUTES {
+        let Some(a) = attr.as_ref() else { break };
+        let Some(name) = attr_name(a) else { break };
+        let field = match name {
+            SCS_ATTR_BRAND_ID => Some(&mut identity.brand_id),
+            SCS_ATTR_ID => Some(&mut identity.id),
+            SCS_ATTR_NAME => Some(&mut identity.name),
+            _ => None,
+        };
+        if let (Some(field), Some(value)) = (field, attr_string(a)) {
+            *field = String::from_utf8_lossy(value).into_owned();
+        }
+        attr = attr.add(1);
+    }
+    identity
+}
+
+/// The cars of ATS's "Road Trip: Ford" pack, which the SDK reports as trucks. The model has to be
+/// named: Ford also builds a truck (the F-MAX), so the make alone says nothing. Anything not listed
+/// stays a truck.
+fn classify_vehicle(identity: &VehicleIdentity) -> u32 {
+    let plain = |s: &str| -> String {
+        s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+    };
+    if !plain(&identity.brand_id).starts_with("ford") {
+        return VEHICLE_TRUCK;
+    }
+    let model = format!("{} {}", plain(&identity.id), plain(&identity.name));
+    let is = |word: &str| model.contains(word);
+    if is("f150") {
+        VEHICLE_PICKUP
+    } else if is("bronco") {
+        VEHICLE_SUV
+    } else if is("mustang") || is("crownvic") {
+        VEHICLE_CAR
+    } else {
+        VEHICLE_TRUCK
+    }
+}
+
+/// Writes what was recognised to the game's log (`game.log.txt`).
+unsafe fn log_vehicle(identity: &VehicleIdentity, class: u32) {
+    let Some(log) = GAME_LOG.lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    let line = format!(
+        "LookAhead: vehicle brand_id={} id={} name={} class={}",
+        identity.brand_id, identity.id, identity.name, class
+    );
+    if let Ok(line) = std::ffi::CString::new(line) {
+        log(SCS_LOG_TYPE_MESSAGE, line.as_ptr());
+    }
+}
+
 /// Parses a trailer configuration into the NUL-padded body type; all zeros when absent or empty.
 /// The string pointer is only valid during the callback (the SDK documents no longer lifetime),
 /// so the bytes are copied here and no pointer is kept.
@@ -478,6 +562,10 @@ unsafe fn on_configuration(info: *const c_void) {
             WHEEL_COUNT.store(count, Ordering::Relaxed);
             WHEELBASE.store(wheels.wheelbase().to_bits(), Ordering::Relaxed);
             ENGINE_RPM_MAX.store(rpm_limit.to_bits(), Ordering::Relaxed);
+            let identity = parse_vehicle_identity(cfg.attributes);
+            let class = classify_vehicle(&identity);
+            VEHICLE_CLASS.store(class, Ordering::Relaxed);
+            log_vehicle(&identity, class);
         }
         // "trailer" is the backward-compatible alias of "trailer.0"; trailer.1..9 are ignored.
         SCS_CONFIG_ID_TRAILER | SCS_CONFIG_ID_TRAILER_0 => {
@@ -543,6 +631,10 @@ pub unsafe extern "system" fn scs_telemetry_init(
     WHEEL_COUNT.store(0, Ordering::Relaxed);
     WHEELBASE.store(0, Ordering::Relaxed);
     ENGINE_RPM_MAX.store(0, Ordering::Relaxed);
+    VEHICLE_CLASS.store(VEHICLE_TRUCK, Ordering::Relaxed);
+    if let Ok(mut guard) = GAME_LOG.lock() {
+        *guard = params.common.log;
+    }
     if let Ok(mut guard) = BODY_TYPE.lock() {
         *guard = [0; TRAILER_BODY_TYPE_LEN];
     }
@@ -862,6 +954,45 @@ mod tests {
         let mut t = blank(c"");
         t.name = std::ptr::null();
         t
+    }
+
+    #[test]
+    fn vehicle_identity_comes_from_the_truck_config() {
+        let attrs = [
+            named_string(c"brand_id", c"ford"),
+            named_string(c"id", c"vehicle.ford.f_150"),
+            named_string(c"name", c"F-150"),
+            named_u32(c"wheels.count", 4),
+            terminator(),
+        ];
+        let identity = unsafe { parse_vehicle_identity(attrs.as_ptr()) };
+        assert_eq!(
+            identity,
+            VehicleIdentity {
+                brand_id: "ford".into(),
+                id: "vehicle.ford.f_150".into(),
+                name: "F-150".into()
+            }
+        );
+        assert_eq!(classify_vehicle(&identity), VEHICLE_PICKUP);
+    }
+
+    #[test]
+    fn only_the_named_ford_cars_leave_the_truck_class() {
+        let class = |brand: &str, id: &str, name: &str| {
+            classify_vehicle(&VehicleIdentity {
+                brand_id: brand.into(),
+                id: id.into(),
+                name: name.into(),
+            })
+        };
+        assert_eq!(class("ford", "", "Bronco"), VEHICLE_SUV);
+        assert_eq!(class("ford", "vehicle.ford.mustang_67", ""), VEHICLE_CAR);
+        assert_eq!(class("ford", "", "Crown Victoria"), VEHICLE_CAR);
+        assert_eq!(class("ford", "vehicle.ford.fmax", "F-MAX"), VEHICLE_TRUCK);
+        assert_eq!(class("peterbilt", "vehicle.peterbilt.389", "389"), VEHICLE_TRUCK);
+        assert_eq!(class("mod", "", "Bronco"), VEHICLE_TRUCK);
+        assert_eq!(class("", "", ""), VEHICLE_TRUCK);
     }
 
     #[test]
