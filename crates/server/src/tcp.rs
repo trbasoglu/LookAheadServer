@@ -1,6 +1,7 @@
 use crate::pipeline::PosePipeline;
 use crate::state::{PhoneCommand, ServerHandle};
 use crate::telemetry;
+use crate::trackir_game::TrackIrGame;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -15,6 +16,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Mutex};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// The phone pings every second, so this long with no line means it is gone without a goodbye
+/// (Wi-Fi dropped, phone asleep). Without it such a session stayed "connected" forever.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reads one line, giving up after [IDLE_TIMEOUT]. Ok(0) is a closed connection, as with read_line.
+async fn read_line_timed<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, line: &mut String) -> anyhow::Result<usize> {
+    match tokio::time::timeout(IDLE_TIMEOUT, reader.read_line(line)).await {
+        Ok(result) => Ok(result?),
+        Err(_) => anyhow::bail!("no message from the phone for {} s", IDLE_TIMEOUT.as_secs()),
+    }
+}
 
 pub struct TcpControlServer {
     pipeline: Arc<PosePipeline>,
@@ -62,7 +75,7 @@ async fn handle_client(
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
 
-    if reader.read_line(&mut line).await? == 0 || line.trim_end() != "HELLO v=2" {
+    if read_line_timed(&mut reader, &mut line).await? == 0 || line.trim_end() != "HELLO v=2" {
         writer.write_all(b"DENIED\n").await?;
         return Ok(());
     }
@@ -84,7 +97,7 @@ async fn handle_client(
     writer.flush().await?;
 
     line.clear();
-    if reader.read_line(&mut line).await? == 0 {
+    if read_line_timed(&mut reader, &mut line).await? == 0 {
         return Ok(());
     }
     let Some(auth_hex) = line.trim().strip_prefix("AUTH ") else {
@@ -113,6 +126,7 @@ async fn handle_client(
     let pusher = tokio::spawn(push_to_phone(
         Arc::clone(&writer),
         handle.telemetry.clone(),
+        handle.trackir_game.clone(),
         handle.subscribe_commands(),
     ));
     let result = command_loop(&mut reader, &writer, &pipeline).await;
@@ -121,18 +135,33 @@ async fn handle_client(
 }
 
 /// Forwards PC commands (e.g. Merkezle) immediately and telemetry at 5 Hz; while there is no
-/// telemetry, repeats `active=0` every 2 s.
+/// telemetry, repeats `active=0` every 2 s. The game status (`STATUS`) goes out when it changes
+/// and every 2 s, so the phone knows a game is running even without telemetry.
 async fn push_to_phone(
     writer: Arc<Mutex<OwnedWriteHalf>>,
     mut telemetry: tokio::sync::watch::Receiver<Option<lookahead_protocol::telemetry::TelemetrySharedData>>,
+    mut trackir_game: tokio::sync::watch::Receiver<Option<TrackIrGame>>,
     mut commands: broadcast::Receiver<PhoneCommand>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_millis(200));
     let mut idle_ticks = 0u32;
     let mut was_live = None;
+    let mut status_ticks = 0u32;
     loop {
+        let mut send_status = false;
         tokio::select! {
-            _ = interval.tick() => {}
+            _ = interval.tick() => {
+                status_ticks += 1;
+                if status_ticks >= 10 {
+                    send_status = true;
+                }
+            }
+            changed = trackir_game.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                send_status = true;
+            }
             command = commands.recv() => {
                 let line: &[u8] = match command {
                     Ok(PhoneCommand::Center) => b"CENTER\n",
@@ -143,6 +172,14 @@ async fn push_to_phone(
                     return;
                 }
                 continue;
+            }
+        }
+        if send_status {
+            status_ticks = 0;
+            let game = trackir_game.borrow_and_update().clone();
+            let line = status_line(game.as_ref(), telemetry.borrow().is_some());
+            if writer.lock().await.write_all(line.as_bytes()).await.is_err() {
+                return;
             }
         }
         let current = *telemetry.borrow_and_update();
@@ -160,6 +197,22 @@ async fn push_to_phone(
     }
 }
 
+/// `STATUS game=<any game> reading=<a TrackIR game polls> [name=<its program name>]`.
+fn status_line(game: Option<&TrackIrGame>, telemetry_live: bool) -> String {
+    let reading = game.is_some();
+    let mut line = format!(
+        "STATUS game={} reading={}",
+        u8::from(reading || telemetry_live),
+        u8::from(reading)
+    );
+    if let Some(name) = game.and_then(|g| g.name.as_deref()) {
+        line.push_str(" name=");
+        line.push_str(&percent_encode(name));
+    }
+    line.push('\n');
+    line
+}
+
 async fn command_loop(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: &Mutex<OwnedWriteHalf>,
@@ -168,7 +221,7 @@ async fn command_loop(
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes_read = reader.read_line(&mut line).await?;
+        let bytes_read = read_line_timed(reader, &mut line).await?;
         if bytes_read == 0 {
             break;
         }
@@ -255,4 +308,17 @@ async fn parse_and_apply_settings(cmd: &str, pipeline: &PosePipeline) {
     }
 
     pipeline.update_mapping(config).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_names_the_game_for_the_phone() {
+        let game = TrackIrGame { name: Some("Bus Simulator 21".into()) };
+        assert_eq!(status_line(Some(&game), false), "STATUS game=1 reading=1 name=Bus%20Simulator%2021\n");
+        assert_eq!(status_line(None, true), "STATUS game=1 reading=0\n");
+        assert_eq!(status_line(None, false), "STATUS game=0 reading=0\n");
+    }
 }

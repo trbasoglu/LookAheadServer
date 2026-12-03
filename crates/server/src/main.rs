@@ -8,18 +8,18 @@ mod icon;
 mod logfile;
 mod mdns;
 mod output;
+mod pairing_key;
 mod pipeline;
 mod qr;
 mod shm_writer;
 mod state;
 mod tcp;
 mod telemetry;
+mod trackir_game;
 mod tray;
 mod udp;
 mod ui;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use mdns::MdnsBroadcaster;
 use output::OutputOwner;
 use pipeline::PosePipeline;
@@ -104,13 +104,10 @@ async fn start_services() -> anyhow::Result<(Arc<ServerHandle>, Arc<Cleanup>)> {
         .map(|ip| ip.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
 
-    // Fresh 256-bit key for this server session, encoded for the QR URI.
-    let mut key_bytes = [0u8; 32];
-    getrandom::getrandom(&mut key_bytes)
-        .map_err(|e| anyhow::anyhow!("system random source failed: {e:?}"))?;
-    let key = URL_SAFE_NO_PAD.encode(key_bytes);
-    let pairing_url = qr::pairing_url(&local_ip, PORT, &key, i18n::s().pc_name);
-    let auth_key = Arc::new(tokio::sync::RwLock::new(key));
+    // Kept between runs, so a paired phone stays paired across restarts and updates.
+    let key = pairing_key::load_or_create()?;
+    let key_id = pairing_key::fingerprint(&key);
+    let auth_key = Arc::new(tokio::sync::RwLock::new(key.clone()));
 
     let shm_writer = SharedMemoryWriter::new()?;
     // Like opentrack, keep a dummy TrackIR.exe running — some games check for it.
@@ -123,15 +120,16 @@ async fn start_services() -> anyhow::Result<(Arc<ServerHandle>, Arc<Cleanup>)> {
     let handle = ServerHandle::new(
         Arc::clone(&pipeline),
         telemetry::spawn_poller(),
+        trackir_game::spawn_watcher(Arc::clone(&pipeline)),
         output,
         local_ip.clone(),
         PORT,
-        pairing_url,
+        key,
     );
 
     let mdns = MdnsBroadcaster::new().ok();
     if let Some(ref broadcaster) = mdns {
-        let _ = broadcaster.register("LookAheadPC", &local_ip, PORT);
+        let _ = broadcaster.register("LookAheadPC", &local_ip, PORT, &key_id);
     }
 
     let addr: SocketAddr = format!("0.0.0.0:{PORT}").parse()?;
@@ -172,6 +170,24 @@ async fn start_services() -> anyhow::Result<(Arc<ServerHandle>, Arc<Cleanup>)> {
         dummy_trackir: Mutex::new(dummy_trackir),
         mdns: Mutex::new(mdns),
     });
+
+    // The address taken at start goes stale after sleep or a network change, and a QR code with
+    // the old one never connects. Follow it, and announce the new one over mDNS.
+    let watch_handle = Arc::clone(&handle);
+    let watch_cleanup = Arc::clone(&cleanup);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            let Ok(ip) = local_ip_address::local_ip().map(|ip| ip.to_string()) else { continue };
+            if watch_handle.set_local_ip(&ip) {
+                tracing::info!("Yerel IP değişti: {ip}");
+                if let Some(broadcaster) = watch_cleanup.mdns.lock().unwrap().as_ref() {
+                    let _ = broadcaster.register("LookAheadPC", &ip, PORT, &key_id);
+                }
+            }
+        }
+    });
     Ok((handle, cleanup))
 }
 
@@ -182,9 +198,7 @@ fn init_logging() {
         tracing_subscriber::fmt().with_env_filter(filter).init();
         return;
     }
-    let dir = std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::PathBuf::from(d).join("LookAhead"))
-        .unwrap_or_else(std::env::temp_dir);
+    let dir = pairing_key::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     match logfile::open(dir.join("server.log")) {
         Ok(writer) => tracing_subscriber::fmt()

@@ -3,6 +3,7 @@
 use crate::diagnostics::{apply_fix, DiagnosticCheckResult, DiagnosticEngine};
 use crate::pipeline::LivePoseSnapshot;
 use crate::state::{ServerHandle, Status};
+use crate::trackir_game::TrackIrGame;
 use crate::tray::{status_rgb, UiRequest};
 use crate::i18n::{self, fill, s, Lang};
 use crate::{autostart, icon, logfile, qr, Cleanup};
@@ -64,11 +65,11 @@ struct App {
     source: PoseSource,
     /// Open while Some; holds the connect counter at opening so a new connection closes it.
     pairing: Option<u64>,
-    qr: Option<(usize, Vec<bool>)>,
+    /// The QR modules and the payload they encode, rebuilt when the address changes.
+    qr: Option<(String, (usize, Vec<bool>))>,
     diagnostics: Option<Vec<DiagnosticCheckResult>>,
     fix_error: Option<String>,
     autostart: (bool, Instant),
-    poll: (u32, Option<Instant>),
     centered_at: Option<Instant>,
     log_cleared_at: Option<Instant>,
 }
@@ -108,17 +109,22 @@ impl App {
             diagnostics: None,
             fix_error: None,
             autostart: (autostart::is_enabled(), Instant::now()),
-            poll: (0, None),
             centered_at: None,
             log_cleared_at: None,
         }
     }
 
     fn open_pairing(&mut self) {
-        if self.qr.is_none() {
-            self.qr = qr::qr_modules(&self.handle.pairing_url).ok();
-        }
+        self.refresh_qr();
         self.pairing = Some(self.handle.connect_events());
+    }
+
+    /// Rebuilds the code if the address in it is no longer the PC's.
+    fn refresh_qr(&mut self) {
+        let url = self.handle.pairing_url();
+        if self.qr.as_ref().map_or(true, |(encoded, _)| *encoded != url) {
+            self.qr = qr::qr_modules(&url).ok().map(|modules| (url, modules));
+        }
     }
 
     fn run_diagnostics(&mut self) {
@@ -127,13 +133,6 @@ impl App {
         self.diagnostics = Some(DiagnosticEngine::run_all(pps, live));
     }
 
-    /// True while the game polled NPClient64.dll within the last 2 s.
-    fn game_reading(&mut self, poll_count: u32) -> bool {
-        if poll_count != self.poll.0 {
-            self.poll = (poll_count, Some(Instant::now()));
-        }
-        self.poll.1.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-    }
 }
 
 impl eframe::App for App {
@@ -157,8 +156,7 @@ impl eframe::App for App {
 
         let snap = self.handle.pipeline.live_snapshot();
         let status = self.handle.status();
-        let poll_count = snap.output.npclient_poll_count;
-        let game_reading = self.game_reading(poll_count);
+        let trackir_game = self.handle.trackir_game_now();
 
         egui::SidePanel::left("pose")
             .exact_width(340.0)
@@ -168,7 +166,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(22, 20)))
-            .show(ctx, |ui| self.main_panel(ui, &snap, &status, game_reading));
+            .show(ctx, |ui| self.main_panel(ui, &snap, &status, trackir_game.as_ref()));
 
         self.pairing_window(ctx);
         self.diagnostics_window(ctx);
@@ -263,18 +261,18 @@ fn axis_row(ui: &mut Ui, name: &str, value: f32, range: f32) {
 // ───────────────────────────── Status & controls ─────────────────────────────
 
 impl App {
-    fn main_panel(&mut self, ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, game_reading: bool) {
+    fn main_panel(&mut self, ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, trackir_game: Option<&TrackIrGame>) {
         self.status_card(ui, status);
         ui.add_space(16.0);
 
         section_label(ui, s().data_flow);
         ui.add_space(8.0);
         let telemetry = self.handle.telemetry_now();
-        card(ui, |ui| draw_chain(ui, snap, status, game_reading, telemetry.as_ref()));
+        card(ui, |ui| draw_chain(ui, snap, status, trackir_game, telemetry.as_ref()));
         ui.add_space(16.0);
 
         ui.columns(2, |cols| {
-            let (value, sub) = telemetry_text(telemetry.as_ref());
+            let (value, sub) = telemetry_text(telemetry.as_ref(), trackir_game);
             mini_card(&mut cols[0], s().hud_telemetry, &value, &sub);
             let (value, sub) = self.phone_text();
             mini_card(&mut cols[1], s().phone, &value, &sub);
@@ -353,7 +351,7 @@ impl App {
             Status::WaitingForPhone => s().status_waiting.to_string(),
             Status::OutputTaken(name) => fill(s().status_taken, &[name]),
         };
-        let here = fill(s().this_pc, &[&format!("{}:{}", self.handle.local_ip, self.handle.port)]);
+        let here = fill(s().this_pc, &[&format!("{}:{}", self.handle.local_ip(), self.handle.port)]);
         let sub = match (status, self.handle.last_phone()) {
             (Status::OutputTaken(name), _) => fill(s().taken_sub, &[name]),
             (Status::WaitingForPhone, _) => fill(s().press_start_at, &[&here]),
@@ -397,9 +395,11 @@ impl App {
     }
 }
 
-fn telemetry_text(t: Option<&TelemetrySharedData>) -> (String, String) {
+fn telemetry_text(t: Option<&TelemetrySharedData>, trackir_game: Option<&TrackIrGame>) -> (String, String) {
     let Some(t) = t else {
-        return (s().no_game_data.into(), s().no_game_data_sub.into());
+        // A TrackIR game without the telemetry plugin is fine: only ETS2/ATS feed the HUD.
+        let sub = if trackir_game.is_some() { s().no_game_data_trackir } else { s().no_game_data_sub };
+        return (s().no_game_data.into(), sub.into());
     };
     let (factor, unit) = if t.game == GAME_ATS { (2.236_936, "mph") } else { (3.6, s().kmh) };
     let speed = (t.speed_mps.abs() * factor).round() as i32;
@@ -408,7 +408,16 @@ fn telemetry_text(t: Option<&TelemetrySharedData>) -> (String, String) {
     (s().game_data.into(), format!("{speed} {unit} · {limit}"))
 }
 
-fn draw_chain(ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, game_reading: bool, t: Option<&TelemetrySharedData>) {
+/// At most `max` characters, with an ellipsis when cut.
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        text.chars().take(max - 1).chain(std::iter::once('…')).collect()
+    }
+}
+
+fn draw_chain(ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, trackir_game: Option<&TrackIrGame>, t: Option<&TelemetrySharedData>) {
     let (phone_color, phone_sub) = match status {
         Status::Tracking | Status::OutputTaken(_) if snap.packets_per_second > 0 => {
             (GREEN, fill(s().per_second, &[&snap.packets_per_second]))
@@ -416,19 +425,21 @@ fn draw_chain(ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, game_readin
         Status::NoFace => (AMBER, s().hop_no_face.into()),
         _ => (TEXT3, s().hop_waiting.into()),
     };
-    let game_name = match t.map(|t| t.game) {
-        Some(GAME_ETS2) => "ETS2",
-        Some(GAME_ATS) => "ATS",
-        _ => s().hop_game,
+    let detected = trackir_game.and_then(|g| g.name.clone());
+    let game_name: String = match t.map(|t| t.game) {
+        Some(GAME_ETS2) => "ETS2".into(),
+        Some(GAME_ATS) => "ATS".into(),
+        // Any other TrackIR game, by its program name, cut to fit under its icon.
+        _ => detected.map(|name| shorten(&name, 18)).unwrap_or_else(|| s().hop_game.into()),
     };
     let (game_color, game_sub) = match status {
         Status::OutputTaken(name) => (AMBER, fill(s().hop_taken, &[name])),
-        _ if game_reading => (GREEN, s().hop_reading.into()),
+        _ if trackir_game.is_some() => (GREEN, s().hop_reading.into()),
         _ => (TEXT3, s().hop_closed.into()),
     };
     let hops = [
-        ("📱", s().phone, phone_color, phone_sub),
-        ("🖥", s().hop_server, GREEN, s().hop_running.to_string()),
+        ("📱", s().phone.to_string(), phone_color, phone_sub),
+        ("🖥", s().hop_server.to_string(), GREEN, s().hop_running.to_string()),
         ("🚚", game_name, game_color, game_sub),
     ];
 
@@ -452,7 +463,7 @@ fn draw_chain(ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, game_readin
         let dot = box_rect.right_top() + vec2(-2.0, 2.0);
         painter.circle_filled(dot, 6.0, CARD);
         painter.circle_filled(dot, 4.5, *color);
-        painter.text(pos2(centers[i], icon_y + 30.0), Align2::CENTER_CENTER, *name, FontId::proportional(14.0), TEXT);
+        painter.text(pos2(centers[i], icon_y + 30.0), Align2::CENTER_CENTER, name.as_str(), FontId::proportional(14.0), TEXT);
         painter.text(
             pos2(centers[i], icon_y + 50.0),
             Align2::CENTER_CENTER,
@@ -472,8 +483,9 @@ impl App {
             self.pairing = None;
             return;
         }
-        let address = format!("{} · {}:{}", s().pc_name, self.handle.local_ip, self.handle.port);
-        let qr = self.qr.clone();
+        self.refresh_qr();
+        let address = format!("{} · {}:{}", s().pc_name, self.handle.local_ip(), self.handle.port);
+        let qr = self.qr.as_ref().map(|(_, modules)| modules.clone());
         let mut close = false;
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of("pairing"),

@@ -2,6 +2,7 @@
 
 use crate::output::OutputOwner;
 use crate::pipeline::PosePipeline;
+use crate::trackir_game::TrackIrGame;
 use lookahead_protocol::telemetry::TelemetrySharedData;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -27,10 +28,13 @@ pub enum Status {
 pub struct ServerHandle {
     pub pipeline: Arc<PosePipeline>,
     pub telemetry: watch::Receiver<Option<TelemetrySharedData>>,
+    /// Any TrackIR game polling for the head pose right now, ETS2/ATS or not.
+    pub trackir_game: watch::Receiver<Option<TrackIrGame>>,
     pub output: Arc<Mutex<OutputOwner>>,
-    pub local_ip: String,
+    /// The address the QR code and mDNS give out. Changes while running (sleep, another network).
+    local_ip: Mutex<String>,
     pub port: u16,
-    pub pairing_url: String,
+    key: String,
     commands: broadcast::Sender<PhoneCommand>,
     sessions: AtomicU32,
     connect_events: AtomicU64,
@@ -41,23 +45,44 @@ impl ServerHandle {
     pub fn new(
         pipeline: Arc<PosePipeline>,
         telemetry: watch::Receiver<Option<TelemetrySharedData>>,
+        trackir_game: watch::Receiver<Option<TrackIrGame>>,
         output: Arc<Mutex<OutputOwner>>,
         local_ip: String,
         port: u16,
-        pairing_url: String,
+        key: String,
     ) -> Arc<Self> {
         Arc::new(Self {
             pipeline,
             telemetry,
+            trackir_game,
             output,
-            local_ip,
+            local_ip: Mutex::new(local_ip),
             port,
-            pairing_url,
+            key,
             commands: broadcast::channel(8).0,
             sessions: AtomicU32::new(0),
             connect_events: AtomicU64::new(0),
             last_phone: Mutex::new(None),
         })
+    }
+
+    pub fn local_ip(&self) -> String {
+        self.local_ip.lock().unwrap().clone()
+    }
+
+    /// Returns true if the address changed.
+    pub fn set_local_ip(&self, ip: &str) -> bool {
+        let mut current = self.local_ip.lock().unwrap();
+        if *current == ip {
+            return false;
+        }
+        *current = ip.to_string();
+        true
+    }
+
+    /// The QR payload for the address as it is now.
+    pub fn pairing_url(&self) -> String {
+        crate::qr::pairing_url(&self.local_ip(), self.port, &self.key, crate::i18n::s().pc_name)
     }
 
     pub fn subscribe_commands(&self) -> broadcast::Receiver<PhoneCommand> {
@@ -88,6 +113,10 @@ impl ServerHandle {
 
     pub fn last_phone(&self) -> Option<(IpAddr, Instant)> {
         *self.last_phone.lock().unwrap()
+    }
+
+    pub fn trackir_game_now(&self) -> Option<TrackIrGame> {
+        self.trackir_game.borrow().clone()
     }
 
     pub fn telemetry_now(&self) -> Option<TelemetrySharedData> {

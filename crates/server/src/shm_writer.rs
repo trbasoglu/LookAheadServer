@@ -91,6 +91,7 @@ impl SharedMemoryWriter {
             status: 1, // Active tracking
             npclient_poll_count: 0, // Written by NPClient64.dll, preserved below.
             npclient_last_status: 0, // Written by NPClient64.dll, preserved below.
+            game_exe: [0; lookahead_protocol::shm::GAME_EXE_LEN], // Written by NPClient64.dll, preserved below.
         };
 
         #[cfg(windows)]

@@ -86,6 +86,18 @@ mod win_shm {
             }
         }
 
+        /// Writes the name of the game that loaded this DLL, so the server can say which it is.
+        pub fn report_game(&self) {
+            use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+            let mut path = [0u16; 1024];
+            let len = unsafe { GetModuleFileNameW(None, &mut path) } as usize;
+            let encoded = lookahead_protocol::shm::encode_game_exe(&String::from_utf16_lossy(&path[..len.min(path.len())]));
+            unsafe {
+                let offset = std::mem::offset_of!(TrackIrSharedData, game_exe);
+                std::ptr::copy_nonoverlapping(encoded.as_ptr(), self.view.add(offset).cast::<u8>(), encoded.len());
+            }
+        }
+
         pub fn report_status(&self, value: u32) {
             unsafe {
                 let offset = std::mem::offset_of!(TrackIrSharedData, npclient_last_status);
@@ -103,6 +115,9 @@ mod win_shm {
         let mut guard = READER.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = SharedMemReader::open();
+            if let Some(reader) = guard.as_ref() {
+                reader.report_game();
+            }
         }
         guard.as_ref().map(f)
     }
