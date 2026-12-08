@@ -83,6 +83,7 @@ Name: "hudplugin"; Description: "{cm:TaskHud}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\NPClient64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\TrackIR.exe"; DestDir: "{app}"; Flags: ignoreversion

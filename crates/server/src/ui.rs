@@ -2,7 +2,7 @@
 
 use crate::diagnostics::{apply_fix, DiagnosticCheckResult, DiagnosticEngine};
 use crate::pipeline::LivePoseSnapshot;
-use crate::state::{ServerHandle, Status};
+use crate::state::{ServerHandle, Status, Update};
 use crate::trackir_game::TrackIrGame;
 use crate::tray::{status_rgb, UiRequest};
 use crate::i18n::{self, fill, s, Lang};
@@ -29,6 +29,7 @@ const RADAR: Color32 = Color32::from_rgb(0x26, 0x32, 0x42);
 const CROSS: Color32 = Color32::from_rgb(0x1F, 0x29, 0x37);
 
 const WINDOW_TITLE: &str = "LookAhead";
+const DOWNLOAD_URL: &str = "https://lookahead.noqda.net";
 const ACTION_ROW_HEIGHT: f32 = 44.0;
 
 pub fn run(handle: Arc<ServerHandle>, cleanup: Arc<Cleanup>, start_hidden: bool) -> anyhow::Result<()> {
@@ -352,22 +353,29 @@ impl App {
             Status::OutputTaken(name) => fill(s().status_taken, &[name]),
         };
         let here = fill(s().this_pc, &[&format!("{}:{}", self.handle.local_ip(), self.handle.port)]);
+        let update = self.handle.update_needed();
         let sub = match (status, self.handle.last_phone()) {
             (Status::OutputTaken(name), _) => fill(s().taken_sub, &[name]),
             (Status::WaitingForPhone, _) => fill(s().press_start_at, &[&here]),
             (_, Some((ip, _))) => format!("{ip} → {here}"),
             (_, None) => here,
         };
+        let notice = update.map(|u| match u {
+            Update::Phone => s().update_phone_sub,
+            Update::Pc => s().update_pc_sub,
+        });
+        let dot = rgb(status_rgb(status, update));
         let connected = self.handle.phone_sessions() > 0;
         let just_centered = self.centered_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                status_dot(ui, rgb(status_rgb(status)));
+                status_dot(ui, dot);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
                     ui.label(RichText::new(sub).size(13.0).color(TEXT2));
+                    if let Some(text) = notice { ui.colored_label(AMBER, text); }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if just_centered { s().centered } else { s().center };
@@ -377,6 +385,9 @@ impl App {
                         self.centered_at = Some(Instant::now());
                     }
                     response.on_disabled_hover_text(s().phone_not_connected);
+                    if update == Some(Update::Pc) && button(ui, s().download, false, true).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(DOWNLOAD_URL));
+                    }
                 });
             });
         });
@@ -497,7 +508,12 @@ impl App {
             |ctx, _class| {
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(BG).inner_margin(Margin::same(24)))
-                    .show(ctx, |ui| pairing_contents(ui, &address, qr.as_ref()));
+                    .show(ctx, |ui| {
+                        if let Some(update) = self.handle.update_needed() {
+                            ui.colored_label(AMBER, match update { Update::Phone => s().update_phone_sub, Update::Pc => s().update_pc_sub });
+                        }
+                        pairing_contents(ui, &address, qr.as_ref());
+                    });
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close = true;
                 }

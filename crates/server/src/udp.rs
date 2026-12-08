@@ -1,18 +1,17 @@
-use crate::pipeline::PosePipeline;
+use crate::state::ServerHandle;
 use lookahead_protocol::packet::{PosePacket, TOTAL_PACKET_SIZE};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 
 pub struct UdpReceiver {
-    pipeline: Arc<PosePipeline>,
+    handle: Arc<ServerHandle>,
     auth_key: Arc<tokio::sync::RwLock<String>>,
 }
 
 impl UdpReceiver {
-    pub fn new(pipeline: Arc<PosePipeline>, auth_key: Arc<tokio::sync::RwLock<String>>) -> Self {
-        Self { pipeline, auth_key }
+    pub fn new(handle: Arc<ServerHandle>, auth_key: Arc<tokio::sync::RwLock<String>>) -> Self {
+        Self { handle, auth_key }
     }
 
     pub async fn run(self, bind_addr: SocketAddr) -> anyhow::Result<()> {
@@ -20,9 +19,7 @@ impl UdpReceiver {
         tracing::info!("UDP Pose receiver listening on {}", bind_addr);
 
         let mut buf = [0u8; 512];
-        // Sequence numbers restart when Android recreates its UDP socket. Track each source
-        // endpoint independently so a newly paired/restarted client is not discarded as stale.
-        let mut last_sequence_by_peer: HashMap<SocketAddr, u32> = HashMap::new();
+        let mut session_drops = 0u64;
         let mut accepted_packets = 0u64;
         let mut rejected_packets = 0u64;
 
@@ -38,20 +35,18 @@ impl UdpReceiver {
 
                     match PosePacket::parse(&buf[..len], key_ref) {
                         Ok(packet) => {
-                            // Drop duplicate or out-of-order packets from this socket only.
-                            if let Some(last_sequence) = last_sequence_by_peer.get(&peer).copied() {
-                                if packet.sequence <= last_sequence
-                                    && last_sequence.wrapping_sub(packet.sequence) < 10000
-                                {
-                                    continue;
+                            if let Err(reason) = self.handle.accept_sequence(peer, packet.sequence, packet.timestamp_us) {
+                                session_drops += 1;
+                                if session_drops == 1 || session_drops % 120 == 0 {
+                                    tracing::warn!("Dropped {session_drops} authenticated UDP poses; latest from {peer}: {reason}");
                                 }
+                                continue;
                             }
-                            last_sequence_by_peer.insert(peer, packet.sequence);
                             accepted_packets += 1;
                             if accepted_packets == 1 || accepted_packets % 120 == 0 {
                                 tracing::info!("Accepted {} authenticated UDP pose packets (latest from {})", accepted_packets, peer);
                             }
-                            self.pipeline.process_incoming_pose(&packet).await;
+                            self.handle.pipeline.process_incoming_pose(&packet).await;
                         }
                         Err(e) => {
                             rejected_packets += 1;

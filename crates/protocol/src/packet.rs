@@ -4,6 +4,11 @@ use sha2::Sha256;
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u8 = 2;
+
+/// Raise together with `COMPAT_LEVEL` in the phone app when a release needs the other side updated
+/// too. The two release numbers are independent, so they cannot be compared. Releases from before
+/// this existed send nothing and count as 0.
+pub const COMPAT_LEVEL: u32 = 1;
 pub const PACKET_HEADER_SIZE: usize = 1 + 1 + 4 + 8; // 14
 pub const PACKET_PAYLOAD_SIZE: usize = (6 * 4) + 1;  // 25
 pub const HMAC_SIZE: usize = 8;
@@ -88,8 +93,9 @@ impl PosePacket {
 
         if let Some(key) = expected_auth_key {
             if !key.is_empty() {
-                let computed_hmac = calculate_hmac(&bytes[0..39], key);
-                if computed_hmac != hmac {
+                let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+                mac.update(&bytes[..39]);
+                if mac.verify_truncated_left(&hmac).is_err() {
                     return Err(PacketError::InvalidSignature);
                 }
             }

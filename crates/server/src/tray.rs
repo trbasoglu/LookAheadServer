@@ -2,7 +2,7 @@
 //! working (status dot, menu) while the window is hidden and egui is not painting.
 
 use crate::i18n::{fill, s};
-use crate::state::Status;
+use crate::state::{Status, Update};
 
 /// Requests from the tray that need the window.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -13,16 +13,32 @@ pub enum UiRequest {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn status_text(status: &Status) -> (&'static str, String) {
+pub fn status_text(status: &Status, update: Option<Update>) -> (&'static str, String) {
+    // The window is usually hidden in the tray, so the notice has to be here too.
+    match update.filter(|_| matches!(status, Status::NoFace | Status::Tracking)) {
+        Some(Update::Phone) => return (s().update_needed, s().update_phone_short.into()),
+        Some(Update::Pc) => return (s().update_needed, s().update_pc_short.into()),
+        None => {}
+    }
     match status {
         Status::Tracking => (s().phone_connected, s().receiving_pose.into()),
         Status::NoFace => (s().phone_connected, s().searching_face.into()),
-        Status::WaitingForPhone => (s().status_waiting, s().press_start.into()),
+        Status::WaitingForPhone => {
+            let hint = match update {
+                Some(Update::Phone) => format!("{} · {}", s().press_start, s().update_phone_short),
+                Some(Update::Pc) => format!("{} · {}", s().press_start, s().update_pc_short),
+                None => s().press_start.into(),
+            };
+            (s().status_waiting, hint)
+        }
         Status::OutputTaken(name) => (s().game_on_other, fill(s().hop_taken, &[name])),
     }
 }
 
-pub fn status_rgb(status: &Status) -> [u8; 3] {
+pub fn status_rgb(status: &Status, update: Option<Update>) -> [u8; 3] {
+    if update.is_some() {
+        return [0xF5, 0x9E, 0x0B];
+    }
     match status {
         Status::Tracking => [0x10, 0xB9, 0x81],
         Status::NoFace | Status::OutputTaken(_) => [0xF5, 0x9E, 0x0B],
@@ -98,9 +114,9 @@ mod imp {
         tc.egui_ctx.request_repaint();
     }
 
-    fn icon_for(status: &Status) -> anyhow::Result<Icon> {
+    fn icon_for(status: &Status, update: Option<Update>) -> anyhow::Result<Icon> {
         const SIZE: u32 = 32;
-        Ok(Icon::from_rgba(crate::icon::rgba(SIZE, Some(status_rgb(status))), SIZE, SIZE)?)
+        Ok(Icon::from_rgba(crate::icon::rgba(SIZE, Some(status_rgb(status, update))), SIZE, SIZE)?)
     }
 
     fn run(tc: TrayContext) -> anyhow::Result<()> {
@@ -126,13 +142,14 @@ mod imp {
         ])?;
 
         let mut status = tc.handle.status();
+        let mut update = tc.handle.update_needed();
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_icon(icon_for(&status)?)
-            .with_tooltip(tooltip(&tc, &status))
+            .with_icon(icon_for(&status, update)?)
+            .with_tooltip(tooltip(&tc, &status, update))
             .build()?;
-        let (title, sub) = status_text(&status);
+        let (title, sub) = status_text(&status, update);
         status_item.set_text(format!("{title} · {sub}"));
 
         let mut last_refresh = Instant::now();
@@ -189,14 +206,16 @@ mod imp {
             if force_refresh || last_refresh.elapsed() >= Duration::from_millis(500) {
                 last_refresh = Instant::now();
                 let now = tc.handle.status();
-                if force_refresh || now != status {
+                let now_update = tc.handle.update_needed();
+                if force_refresh || now != status || now_update != update {
                     force_refresh = false;
                     status = now;
-                    let _ = tray.set_icon(Some(icon_for(&status)?));
-                    let (title, sub) = status_text(&status);
+                    update = now_update;
+                    let _ = tray.set_icon(Some(icon_for(&status, update)?));
+                    let (title, sub) = status_text(&status, update);
                     status_item.set_text(format!("{title} · {sub}"));
                 }
-                let _ = tray.set_tooltip(Some(tooltip(&tc, &status)));
+                let _ = tray.set_tooltip(Some(tooltip(&tc, &status, update)));
                 // The window's switch may have changed it.
                 autostart_item.set_checked(autostart::is_enabled());
             }
@@ -205,10 +224,10 @@ mod imp {
         }
     }
 
-    fn tooltip(tc: &TrayContext, status: &Status) -> String {
-        let (title, sub) = status_text(status);
+    fn tooltip(tc: &TrayContext, status: &Status, update: Option<Update>) -> String {
+        let (title, sub) = status_text(status, update);
         match status {
-            Status::Tracking => format!(
+            Status::Tracking if update.is_none() => format!(
                 "LookAhead · {title}, {}",
                 fill(s().per_second, &[&tc.handle.pipeline.get_packets_last_2s()])
             ),
