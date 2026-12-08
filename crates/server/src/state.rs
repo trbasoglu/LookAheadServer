@@ -1,5 +1,6 @@
 //! State shared between the network tasks (tokio), the window (egui) and the tray thread.
 
+use crate::known_games::KnownGames;
 use crate::output::OutputOwner;
 use crate::pipeline::PosePipeline;
 use crate::trackir_game::TrackIrGame;
@@ -97,6 +98,8 @@ pub struct ServerHandle {
     pub telemetry: watch::Receiver<Option<TelemetrySharedData>>,
     /// Any TrackIR game polling for the head pose right now, ETS2/ATS or not.
     pub trackir_game: watch::Receiver<Option<TrackIrGame>>,
+    /// Every game that has polled the TrackIR interface, kept between runs.
+    pub known_games: Arc<KnownGames>,
     pub output: Arc<Mutex<OutputOwner>>,
     /// The address the QR code and mDNS give out. Changes while running (sleep, another network).
     local_ip: Mutex<String>,
@@ -117,6 +120,7 @@ impl ServerHandle {
         pipeline: Arc<PosePipeline>,
         telemetry: watch::Receiver<Option<TelemetrySharedData>>,
         trackir_game: watch::Receiver<Option<TrackIrGame>>,
+        known_games: Arc<KnownGames>,
         output: Arc<Mutex<OutputOwner>>,
         local_ip: String,
         port: u16,
@@ -126,6 +130,7 @@ impl ServerHandle {
             pipeline,
             telemetry,
             trackir_game,
+            known_games,
             output,
             local_ip: Mutex::new(local_ip),
             port,

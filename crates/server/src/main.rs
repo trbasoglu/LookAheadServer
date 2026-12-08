@@ -15,6 +15,8 @@ mod shm_writer;
 mod state;
 mod tcp;
 mod telemetry;
+mod game_title;
+mod known_games;
 mod trackir_game;
 mod tray;
 mod udp;
@@ -117,10 +119,13 @@ async fn start_services() -> anyhow::Result<(Arc<ServerHandle>, Arc<Cleanup>)> {
     let output = Arc::new(Mutex::new(OutputOwner::Ours));
     output::spawn_watcher(Arc::clone(&output));
 
+    // Games that support TrackIR, noted whenever one polls, phone or no phone.
+    let known_games = Arc::new(known_games::KnownGames::load());
     let handle = ServerHandle::new(
         Arc::clone(&pipeline),
         telemetry::spawn_poller(),
-        trackir_game::spawn_watcher(Arc::clone(&pipeline)),
+        trackir_game::spawn_watcher(Arc::clone(&pipeline), Arc::clone(&known_games)),
+        known_games,
         output,
         local_ip.clone(),
         PORT,
