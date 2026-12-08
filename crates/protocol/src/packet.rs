@@ -9,6 +9,10 @@ pub const PROTOCOL_VERSION: u8 = 2;
 /// too. The two release numbers are independent, so they cannot be compared. Releases from before
 /// this existed send nothing and count as 0.
 pub const COMPAT_LEVEL: u32 = 1;
+
+/// The oldest phone level this PC still works fully with. Level 0 phones (no `APP` line) only lack
+/// the update notices, so they are not told to update. Raise it when a phone must be updated.
+pub const MIN_PHONE_LEVEL: u32 = 0;
 pub const PACKET_HEADER_SIZE: usize = 1 + 1 + 4 + 8; // 14
 pub const PACKET_PAYLOAD_SIZE: usize = (6 * 4) + 1;  // 25
 pub const HMAC_SIZE: usize = 8;

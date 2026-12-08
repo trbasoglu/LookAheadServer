@@ -37,13 +37,13 @@ impl UdpReceiver {
                         Ok(packet) => {
                             if let Err(reason) = self.handle.accept_sequence(peer, packet.sequence, packet.timestamp_us) {
                                 session_drops += 1;
-                                if session_drops == 1 || session_drops % 120 == 0 {
+                                if session_drops == 1 || session_drops.is_multiple_of(120) {
                                     tracing::warn!("Dropped {session_drops} authenticated UDP poses; latest from {peer}: {reason}");
                                 }
                                 continue;
                             }
                             accepted_packets += 1;
-                            if accepted_packets == 1 || accepted_packets % 120 == 0 {
+                            if accepted_packets == 1 || accepted_packets.is_multiple_of(120) {
                                 tracing::info!("Accepted {} authenticated UDP pose packets (latest from {})", accepted_packets, peer);
                             }
                             self.handle.pipeline.process_incoming_pose(&packet).await;

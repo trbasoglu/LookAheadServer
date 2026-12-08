@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use lookahead_protocol::mapping::MappingConfig;
-use lookahead_protocol::packet::{COMPAT_LEVEL, PROTOCOL_VERSION};
+use lookahead_protocol::packet::{COMPAT_LEVEL, MIN_PHONE_LEVEL, PROTOCOL_VERSION};
 use sha2::Sha256;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -85,6 +85,9 @@ async fn handle_client(
     };
 
     if version != u32::from(PROTOCOL_VERSION) {
+        // Shown only beside the connection hint while no phone is connected, and only for a while,
+        // so an unauthenticated line cannot hide anything.
+        handle.note_version_mismatch(version, u32::from(PROTOCOL_VERSION));
         writer.write_all(format!("DENIED v={PROTOCOL_VERSION}\n").as_bytes()).await?;
         return Ok(());
     }
@@ -244,14 +247,14 @@ async fn command_loop(
             "PING" => {
                 if ping_seen && !level_known {
                     level_known = true;
-                    session.set_update(Update::needed(0, COMPAT_LEVEL));
+                    session.set_update(phone_update(0));
                 }
                 ping_seen = true;
                 writer.lock().await.write_all(b"PONG\n").await?
             }
             cmd if cmd == "APP" || cmd.starts_with("APP ") => {
                 level_known = true;
-                session.set_update(Update::needed(app_level(cmd), COMPAT_LEVEL));
+                session.set_update(phone_update(app_level(cmd)));
             }
             "CMD:CENTER" => {
                 tracing::info!("Center command received from phone");
@@ -267,6 +270,16 @@ async fn command_loop(
     }
 
     Ok(())
+}
+
+/// Which side to update for a phone at `level`: newer than us means this PC is behind; older is
+/// fine down to [MIN_PHONE_LEVEL].
+#[allow(clippy::absurd_extreme_comparisons)] // MIN_PHONE_LEVEL is 0 until a phone must update.
+fn phone_update(level: u32) -> Option<Update> {
+    match Update::needed(level, COMPAT_LEVEL) {
+        Some(Update::Phone) if level >= MIN_PHONE_LEVEL => None,
+        other => other,
+    }
 }
 
 /// The version in `HELLO v=<n>`, or None for anything else.
@@ -361,6 +374,9 @@ mod tests {
         assert_eq!(Update::needed(0, 1), Some(Update::Phone));
         assert_eq!(Update::needed(2, 1), Some(Update::Pc));
         assert_eq!(Update::needed(1, 1), None);
+        assert_eq!(phone_update(0), None, "phones from before APP still work");
+        assert_eq!(phone_update(COMPAT_LEVEL), None);
+        assert_eq!(phone_update(COMPAT_LEVEL + 1), Some(Update::Pc));
     }
 
     #[test]

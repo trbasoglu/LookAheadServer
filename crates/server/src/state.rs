@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
 /// Messages pushed to every connected phone on the control channel.
@@ -44,10 +44,35 @@ impl Update {
     }
 }
 
+/// How long an ended control session still vouches for its IP's UDP poses, so tracking survives
+/// the control client's reconnect backoff (1, 2, 4, 8, then 10 s) after a Wi-Fi hiccup.
+const UDP_GRACE: Duration = Duration::from_secs(30);
+
+/// How long a refused protocol version is shown while no phone is connected.
+const MISMATCH_SHOWN: Duration = Duration::from_secs(120);
+
+/// Within one stream the sequence only moves this little: up to this far ahead is the next pose
+/// (lost packets in between), up to this far behind a delayed or replayed one.
+const REPLAY_WINDOW: u32 = 10_000;
+
+/// After a restart on a new port, how long the old port's packets are still in flight and refused.
+const RETIRED_FOR: Duration = Duration::from_secs(2);
+
 struct StreamPosition {
     port: u16,
     sequence: u32,
     timestamp_us: u64,
+    /// Ports of streams that restarts replaced, each until [RETIRED_FOR] has passed: their late
+    /// packets must not take the stream back.
+    retired: Vec<(u16, Instant)>,
+}
+
+struct Session {
+    ip: IpAddr,
+    stream: Option<StreamPosition>,
+    update: Option<Update>,
+    /// When the control connection closed; UDP from its IP is still accepted for [UDP_GRACE].
+    ended: Option<Instant>,
 }
 
 pub struct ServerHandle {
@@ -64,8 +89,10 @@ pub struct ServerHandle {
     sessions: AtomicU32,
     connect_events: AtomicU64,
     last_phone: Mutex<Option<(IpAddr, Instant)>>,
-    sequences: Mutex<BTreeMap<u64, (IpAddr, Option<StreamPosition>)>>,
-    update: Mutex<BTreeMap<u64, Update>>,
+    /// By connection id, so the newest session is last.
+    phones: Mutex<BTreeMap<u64, Session>>,
+    /// A phone refused at HELLO for its protocol version, and when.
+    mismatch: Mutex<Option<(Update, Instant)>>,
 }
 
 impl ServerHandle {
@@ -90,8 +117,8 @@ impl ServerHandle {
             sessions: AtomicU32::new(0),
             connect_events: AtomicU64::new(0),
             last_phone: Mutex::new(None),
-            sequences: Mutex::new(BTreeMap::new()),
-            update: Mutex::new(BTreeMap::new()),
+            phones: Mutex::new(BTreeMap::new()),
+            mismatch: Mutex::new(None),
         })
     }
 
@@ -128,7 +155,10 @@ impl ServerHandle {
         self.sessions.fetch_add(1, Ordering::Relaxed);
         let id = self.connect_events.fetch_add(1, Ordering::Relaxed);
         *self.last_phone.lock().unwrap() = Some((peer, Instant::now()));
-        self.sequences.lock().unwrap().insert(id, (peer, None));
+        let mut phones = self.phones.lock().unwrap();
+        phones.retain(|_, s| s.ended.is_none_or(|t| t.elapsed() < UDP_GRACE));
+        phones.insert(id, Session { ip: peer, stream: None, update: None, ended: None });
+        *self.mismatch.lock().unwrap() = None;
         SessionGuard { handle: Arc::clone(self), id }
     }
 
@@ -145,29 +175,65 @@ impl ServerHandle {
         *self.last_phone.lock().unwrap()
     }
 
-    /// Use the newest authenticated control session for this IP, across UDP port changes.
+    /// Accepts a pose from the newest live control session for its IP or, with none live, the one
+    /// that ended last, if within [UDP_GRACE]: the phone was streaming to that one.
+    ///
+    /// The sequence orders poses, and carries on when the phone recreates its UDP socket. The phone
+    /// stamps camera poses and its neutral pose from different clocks, so timestamps are compared
+    /// only when the sequence breaks off: a jump past [REPLAY_WINDOW], or any step back from a new
+    /// port. Either means the phone's pose streamer was recreated, and is taken with a newer timestamp.
     pub fn accept_sequence(&self, peer: SocketAddr, sequence: u32, timestamp_us: u64) -> Result<(), &'static str> {
-        let mut sessions = self.sequences.lock().unwrap();
-        let (_, last) = sessions.values_mut().rev().find(|(ip, _)| *ip == peer.ip())
-            .ok_or("no authenticated TCP session for UDP source IP")?;
-        if let Some(prev) = last {
-            // Android's pose timestamp survives socket recreation. Require a newer pose
-            // before switching ports so delayed packets cannot switch the stream back.
-            if prev.port != peer.port() {
+        let mut phones = self.phones.lock().unwrap();
+        let ip = peer.ip();
+        let live = phones.iter().rev().find(|(_, s)| s.ip == ip && s.ended.is_none());
+        let in_grace = || phones.iter()
+            .filter(|(_, s)| s.ip == ip && s.ended.is_some_and(|t| t.elapsed() < UDP_GRACE))
+            .max_by_key(|(_, s)| s.ended);
+        let Some((&id, _)) = live.or_else(in_grace) else {
+            return Err("no authenticated TCP session for UDP source IP");
+        };
+        let session = phones.get_mut(&id).expect("found above");
+        let port = peer.port();
+        let mut retired = Vec::new();
+        if let Some(prev) = &session.stream {
+            retired = prev.retired.iter().copied().filter(|(_, at)| at.elapsed() < RETIRED_FOR).collect();
+            if retired.iter().any(|&(old, _)| old == port) {
+                return Err("late pose from a restarted stream's old UDP port");
+            }
+            let ahead = sequence.wrapping_sub(prev.sequence);
+            let behind = prev.sequence.wrapping_sub(sequence);
+            let in_step = (1..=REPLAY_WINDOW).contains(&ahead);
+            let broke_off = (ahead > REPLAY_WINDOW && behind > REPLAY_WINDOW) || (!in_step && port != prev.port);
+            if broke_off {
                 if timestamp_us <= prev.timestamp_us {
-                    return Err("stale pose from another UDP port");
+                    return Err("pose stream restarted with an older timestamp");
                 }
-            } else if timestamp_us < prev.timestamp_us ||
-                !(1..=i32::MAX as u32).contains(&sequence.wrapping_sub(prev.sequence)) {
-                return Err("stale pose on active UDP port");
+                if port != prev.port {
+                    retired.push((prev.port, Instant::now()));
+                }
+            } else if !in_step {
+                return Err("stale or repeated pose sequence");
             }
         }
-        *last = Some(StreamPosition { port: peer.port(), sequence, timestamp_us });
+        session.stream = Some(StreamPosition { port, sequence, timestamp_us, retired });
         Ok(())
     }
 
+    /// Call when a phone is refused at HELLO for its protocol version.
+    pub fn note_version_mismatch(&self, theirs: u32, ours: u32) {
+        if let Some(update) = Update::needed(theirs, ours) {
+            *self.mismatch.lock().unwrap() = Some((update, Instant::now()));
+        }
+    }
+
+    /// The newest connected phone's notice; with none connected, a recent protocol refusal.
     pub fn update_needed(&self) -> Option<Update> {
-        self.update.lock().unwrap().values().next_back().copied()
+        if let Some(newest) = self.phones.lock().unwrap().values().rev().find(|s| s.ended.is_none()) {
+            return newest.update;
+        }
+        self.mismatch.lock().unwrap()
+            .filter(|(_, at)| at.elapsed() < MISMATCH_SHOWN)
+            .map(|(update, _)| update)
     }
 
     pub fn trackir_game_now(&self) -> Option<TrackIrGame> {
@@ -200,18 +266,18 @@ pub struct SessionGuard {
 impl SessionGuard {
     /// What this phone's level shows.
     pub fn set_update(&self, update: Option<Update>) {
-        let mut notice = self.handle.update.lock().unwrap();
-        match update {
-            Some(update) => notice.insert(self.id, update),
-            None => notice.remove(&self.id),
-        };
+        if let Some(session) = self.handle.phones.lock().unwrap().get_mut(&self.id) {
+            session.update = update;
+        }
     }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.handle.sequences.lock().unwrap().remove(&self.id);
-        self.set_update(None);
+        if let Some(session) = self.handle.phones.lock().unwrap().get_mut(&self.id) {
+            session.ended = Some(Instant::now());
+            session.update = None;
+        }
         self.handle.sessions.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -220,9 +286,8 @@ impl Drop for SessionGuard {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_phone_takes_its_notice_with_it() {
-        let handle = ServerHandle::new(
+    fn handle() -> Arc<ServerHandle> {
+        ServerHandle::new(
             PosePipeline::new(crate::shm_writer::SharedMemoryWriter::new().unwrap()),
             watch::channel(None).1,
             watch::channel(None).1,
@@ -230,24 +295,129 @@ mod tests {
             String::new(),
             0,
             String::new(),
-        );
+        )
+    }
+
+    #[test]
+    fn poses_follow_the_sequence_across_ports_and_clocks() {
+        let handle = handle();
         let peer = IpAddr::from([127, 0, 0, 1]);
-        let current = handle.phone_connected(peer);
         let first = SocketAddr::new(peer, 4120);
         let second = SocketAddr::new(peer, 4121);
-        assert!(handle.accept_sequence(first, u32::MAX, 1).is_ok());
-        assert!(handle.accept_sequence(first, 0, 2).is_ok());
-        assert!(handle.accept_sequence(first, 108000, 3).is_ok());
-        assert!(handle.accept_sequence(second, 0, 4).is_ok());
-        assert!(handle.accept_sequence(first, 108000, 3).is_err());
-        assert!(handle.accept_sequence(second, 0, 4).is_err());
-        current.set_update(None);
+        assert!(handle.accept_sequence(first, 1, 1).is_err(), "no session yet");
+        let session = handle.phone_connected(peer);
+        assert!(handle.accept_sequence(first, u32::MAX, 500).is_ok());
+        assert!(handle.accept_sequence(first, 0, 600).is_ok(), "wraps");
+        assert!(handle.accept_sequence(first, 108_000, 400).is_err(), "far ahead needs a newer timestamp");
+        assert!(handle.accept_sequence(first, 108_000, 700).is_ok());
+        // The neutral pose comes from another clock, so its timestamp may be lower.
+        assert!(handle.accept_sequence(first, 108_001, 10).is_ok());
+        // A new socket keeps the sequence going; the old port's late packets are behind it.
+        assert!(handle.accept_sequence(second, 108_002, 800).is_ok());
+        assert!(handle.accept_sequence(first, 108_000, 700).is_err());
+        assert!(handle.accept_sequence(second, 108_002, 800).is_err(), "repeat");
+        // A recreated streamer starts again at 0 with a newer timestamp.
+        assert!(handle.accept_sequence(second, 1, 900).is_ok());
+        assert!(handle.accept_sequence(second, 108_001, 10).is_err(), "old pose replayed");
+        // Poses keep flowing while the control client reconnects.
+        drop(session);
+        assert!(handle.accept_sequence(second, 2, 1000).is_ok());
+    }
+
+    #[test]
+    fn a_restart_on_a_new_port_is_taken_within_the_window() {
+        let handle = handle();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let old = SocketAddr::new(peer, 4120);
+        let new = SocketAddr::new(peer, 4121);
+        let _session = handle.phone_connected(peer);
+        assert!(handle.accept_sequence(old, 5_000, 100).is_ok());
+        // Recreated streamer: new socket, sequence from 0, later timestamp.
+        assert!(handle.accept_sequence(new, 0, 200).is_ok());
+        assert!(handle.accept_sequence(new, 1, 210).is_ok());
+        // On the same port a step back is still refused.
+        assert!(handle.accept_sequence(new, 0, 300).is_err());
+        // The old socket's late packet looks in step, but its port is retired.
+        assert!(handle.accept_sequence(old, 5_001, 150).is_err());
+        // So a neutral pose stamped from the other, lower clock still follows the new stream.
+        assert!(handle.accept_sequence(new, 2, 50).is_ok());
+        assert!(handle.accept_sequence(new, 3, 230).is_ok());
+    }
+
+    #[test]
+    fn back_to_back_restarts_keep_every_old_port_retired() {
+        let handle = handle();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let [a, b, c] = [4120, 4121, 4122].map(|port| SocketAddr::new(peer, port));
+        let _session = handle.phone_connected(peer);
+        assert!(handle.accept_sequence(a, 5_000, 100).is_ok());
+        assert!(handle.accept_sequence(b, 0, 200).is_ok());
+        assert!(handle.accept_sequence(c, 0, 300).is_ok());
+        assert!(handle.accept_sequence(c, 1, 310).is_ok());
+        assert!(handle.accept_sequence(a, 5_001, 150).is_err(), "A is still retired");
+        assert!(handle.accept_sequence(b, 2, 250).is_err(), "B is retired too");
+        assert!(handle.accept_sequence(c, 2, 50).is_ok(), "C's neutral pose from the lower clock");
+    }
+
+    #[test]
+    fn a_live_session_wins_over_an_ended_one() {
+        let handle = handle();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let addr = SocketAddr::new(peer, 4120);
+        let older = handle.phone_connected(peer);
+        let newer = handle.phone_connected(peer);
+        assert!(handle.accept_sequence(addr, 100, 100).is_ok());
+        drop(newer);
+        // The older connection is still authenticated and has its own stream position.
+        assert!(handle.accept_sequence(addr, 50, 50).is_ok());
+        drop(older);
+    }
+
+    #[test]
+    fn the_session_that_ended_last_keeps_its_grace() {
+        let handle = handle();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let addr = SocketAddr::new(peer, 4120);
+        let older = handle.phone_connected(peer);
+        let newer = handle.phone_connected(peer);
+        let newer_id = newer.id;
+        drop(newer);
+        // The newer connection closed 31 s ago; the older one only just now.
+        handle.phones.lock().unwrap().get_mut(&newer_id).unwrap().ended =
+            Some(Instant::now() - Duration::from_secs(31));
+        drop(older);
+        assert!(handle.accept_sequence(addr, 1, 1).is_ok());
+    }
+
+    #[test]
+    fn the_stream_carries_on_in_the_session_that_ended_last() {
+        let handle = handle();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let addr = SocketAddr::new(peer, 4120);
+        let older = handle.phone_connected(peer);
+        let newer = handle.phone_connected(peer);
+        assert!(handle.accept_sequence(addr, 5_000, 100).is_ok());
+        drop(newer);
+        // Both in grace; the older connection carries on and closes after the newer one.
+        assert!(handle.accept_sequence(addr, 50, 50).is_ok());
+        drop(older);
+        assert!(handle.accept_sequence(addr, 51, 60).is_ok());
+    }
+
+    #[test]
+    fn the_newest_phone_decides_the_notice() {
+        let handle = handle();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        handle.note_version_mismatch(3, 2);
+        assert_eq!(handle.update_needed(), Some(Update::Pc));
         let old = handle.phone_connected(peer);
+        assert_eq!(handle.update_needed(), None, "a connection clears the refusal");
         old.set_update(Some(Update::Phone));
+        let current = handle.phone_connected(peer);
+        assert_eq!(handle.update_needed(), None, "the up-to-date phone is newer");
+        drop(current);
         assert_eq!(handle.update_needed(), Some(Update::Phone));
         drop(old);
-        drop(current);
-        assert!(handle.accept_sequence(second, 1, 5).is_err());
         assert_eq!(handle.update_needed(), None);
     }
 }
