@@ -36,12 +36,12 @@ pub fn status_text(status: &Status, update: Option<Update>) -> (&'static str, St
 }
 
 pub fn status_rgb(status: &Status, update: Option<Update>) -> [u8; 3] {
-    if update.is_some() {
-        return [0xF5, 0x9E, 0x0B];
+    if update.is_some() && matches!(status, Status::NoFace | Status::Tracking) {
+        return [0xFF, 0xB0, 0x20];
     }
     match status {
         Status::Tracking => [0x10, 0xB9, 0x81],
-        Status::NoFace | Status::OutputTaken(_) => [0xF5, 0x9E, 0x0B],
+        Status::NoFace | Status::OutputTaken(_) => [0xF9, 0x73, 0x16],
         Status::WaitingForPhone => [0x57, 0x60, 0x6A],
     }
 }
@@ -58,11 +58,11 @@ mod imp {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
+    use windows::Win32::Foundation::{GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND, LPARAM};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, FindWindowW, PeekMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, MSG,
-        PM_REMOVE, SW_RESTORE, SW_SHOW,
+        DispatchMessageW, EnumWindows, GetWindowTextW, PeekMessageW, SetForegroundWindow, ShowWindow,
+        TranslateMessage, MSG, PM_REMOVE, SW_RESTORE, SW_SHOW,
     };
 
     pub struct TrayContext {
@@ -82,13 +82,33 @@ mod imp {
                 std::mem::forget(_mutex);
                 return false;
             }
-            if let Ok(hwnd) = FindWindowW(None, w!("LookAhead")) {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+            match running_window() {
+                Some(hwnd) => {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                None => tracing::warn!("Another copy is running, but its window was not found"),
             }
             true
         }
+    }
+
+    /// The running copy's main window, whatever its version: the title carries the version.
+    fn running_window() -> Option<HWND> {
+        unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+            let mut buf = [0u16; 64];
+            let len = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+            if crate::ui::is_main_window_title(&String::from_utf16_lossy(&buf[..len])) {
+                unsafe { *(found.0 as *mut Option<HWND>) = Some(hwnd) };
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut found: Option<HWND> = None;
+        // Stopping at the match makes EnumWindows report an error; `found` is what counts.
+        let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut found as *mut Option<HWND> as isize)) };
+        found
     }
 
     pub fn spawn(tc: TrayContext) {

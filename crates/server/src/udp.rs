@@ -20,6 +20,7 @@ impl UdpReceiver {
 
         let mut buf = [0u8; 512];
         let mut session_drops = 0u64;
+        let mut missing_session_drops = 0u64;
         let mut accepted_packets = 0u64;
         let mut rejected_packets = 0u64;
 
@@ -36,9 +37,14 @@ impl UdpReceiver {
                     match PosePacket::parse(&buf[..len], key_ref) {
                         Ok(packet) => {
                             if let Err(reason) = self.handle.accept_sequence(peer, packet.sequence, packet.timestamp_us) {
-                                session_drops += 1;
-                                if session_drops == 1 || session_drops.is_multiple_of(120) {
-                                    tracing::warn!("Dropped {session_drops} authenticated UDP poses; latest from {peer}: {reason}");
+                                let count = if reason == crate::state::NO_UDP_SESSION {
+                                    &mut missing_session_drops
+                                } else {
+                                    &mut session_drops
+                                };
+                                *count += 1;
+                                if *count == 1 || count.is_multiple_of(120) {
+                                    tracing::warn!("Dropped {count} authenticated UDP poses; latest from {peer}: {reason}");
                                 }
                                 continue;
                             }

@@ -20,7 +20,9 @@ const CARD: Color32 = Color32::from_rgb(0x16, 0x1B, 0x22);
 const ELEV: Color32 = Color32::from_rgb(0x1C, 0x22, 0x2B);
 const BORDER: Color32 = Color32::from_rgb(0x26, 0x2F, 0x3D);
 const DIVIDER: Color32 = Color32::from_rgb(0x1E, 0x26, 0x32);
-const AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+// The phone app's accent and warning colours (Accent.kt, Color.kt there).
+const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB0, 0x20);
+const WARNING: Color32 = Color32::from_rgb(0xF9, 0x73, 0x16);
 const GREEN: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
 const TEXT: Color32 = Color32::from_rgb(0xF0, 0xF6, 0xFC);
 const TEXT2: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
@@ -28,8 +30,16 @@ const TEXT3: Color32 = Color32::from_rgb(0x57, 0x60, 0x6A);
 const RADAR: Color32 = Color32::from_rgb(0x26, 0x32, 0x42);
 const CROSS: Color32 = Color32::from_rgb(0x1F, 0x29, 0x37);
 
-const WINDOW_TITLE: &str = "LookAhead";
-const DOWNLOAD_URL: &str = "https://lookahead.noqda.net";
+pub(crate) const WINDOW_TITLE: &str = concat!("LookAhead Server v", env!("CARGO_PKG_VERSION"));
+
+/// Whether a window is the main window of any copy of the server: the one running may be another
+/// version (an older install, a dev build), and builds before the version was shown used "LookAhead".
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_main_window_title(title: &str) -> bool {
+    title == "LookAhead" || title.strip_prefix("LookAhead Server v").is_some_and(|version| !version.is_empty())
+}
+const RELEASES_URL: &str = "https://github.com/lookahead-app/server-app/releases";
+const MOBILE_URL: &str = "https://lookahead.noqda.net";
 const ACTION_ROW_HEIGHT: f32 = 44.0;
 
 pub fn run(handle: Arc<ServerHandle>, cleanup: Arc<Cleanup>, start_hidden: bool) -> anyhow::Result<()> {
@@ -60,6 +70,57 @@ enum PoseSource {
     Phone,
 }
 
+enum ReleaseCheck {
+    Idle,
+    Pending(mpsc::Receiver<anyhow::Result<Option<semver::Version>>>),
+    Current,
+    Available(semver::Version),
+    Failed,
+}
+
+fn check_release() -> anyhow::Result<Option<semver::Version>> {
+    #[derive(serde::Deserialize)]
+    struct Release {
+        assets: Vec<Asset>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Asset {
+        name: String,
+    }
+
+    #[cfg(windows)]
+    let mut curl = {
+        use std::os::windows::process::CommandExt;
+        let system_curl = std::env::var_os("SystemRoot")
+            .map(|root| std::path::PathBuf::from(root).join("System32/curl.exe"));
+        let curl_path = system_curl.into_iter()
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|dir| dir.is_absolute()).map(|dir| dir.join("curl.exe")))
+            .find(|path| path.is_file())
+            .ok_or_else(|| anyhow::anyhow!("curl.exe missing from System32 and PATH"))?;
+        let mut cmd = std::process::Command::new(curl_path);
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut curl = std::process::Command::new("curl");
+
+    let output = curl.args([
+        "-q", "--fail", "--silent", "--show-error", "--max-time", "12",
+        "--user-agent", WINDOW_TITLE,
+        "https://api.github.com/repos/lookahead-app/server-app/releases/latest",
+    ]).output()?;
+    anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let release: Release = serde_json::from_slice(&output.stdout)?;
+    // The installer uses the Cargo package version; release tags can use a different number.
+    let installer_version = release.assets.iter().find_map(|asset| {
+        asset.name.strip_prefix("LookAhead-Setup-")?.strip_suffix(".exe")
+    }).ok_or_else(|| anyhow::anyhow!("release has no LookAhead-Setup-<version>.exe installer"))?;
+    let latest = semver::Version::parse(installer_version)?;
+    let installed = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    Ok(latest.cmp_precedence(&installed).is_gt().then_some(latest))
+}
+
 struct App {
     handle: Arc<ServerHandle>,
     requests: mpsc::Receiver<UiRequest>,
@@ -68,6 +129,9 @@ struct App {
     pairing: Option<u64>,
     /// The QR modules and the payload they encode, rebuilt when the address changes.
     qr: Option<(String, (usize, Vec<bool>))>,
+    release_check: ReleaseCheck,
+    mobile_open: bool,
+    mobile_qr: Option<(usize, Vec<bool>)>,
     diagnostics: Option<Vec<DiagnosticCheckResult>>,
     fix_error: Option<String>,
     autostart: (bool, Instant),
@@ -107,6 +171,9 @@ impl App {
             source: PoseSource::Game,
             pairing: None,
             qr: None,
+            release_check: ReleaseCheck::Idle,
+            mobile_open: false,
+            mobile_qr: qr::qr_modules(MOBILE_URL).ok(),
             diagnostics: None,
             fix_error: None,
             autostart: (autostart::is_enabled(), Instant::now()),
@@ -169,6 +236,19 @@ impl eframe::App for App {
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(22, 20)))
             .show(ctx, |ui| self.main_panel(ui, &snap, &status, trackir_game.as_ref()));
 
+        egui::Window::new(s().download_mobile)
+            .id(egui::Id::new("mobile_download"))
+            .open(&mut self.mobile_open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(240.0, 240.0), Sense::hover());
+                    draw_qr(ui.painter(), rect, self.mobile_qr.as_ref());
+                    ui.add_space(8.0);
+                    ui.hyperlink(MOBILE_URL);
+                });
+            });
         self.pairing_window(ctx);
         self.diagnostics_window(ctx);
 
@@ -179,6 +259,37 @@ impl eframe::App for App {
 // ───────────────────────────── Live pose ─────────────────────────────
 
 impl App {
+    fn release_controls(&mut self, ui: &mut Ui) {
+        if let ReleaseCheck::Pending(rx) = &self.release_check {
+            match rx.try_recv() {
+                Ok(Ok(Some(version))) => self.release_check = ReleaseCheck::Available(version),
+                Ok(Ok(None)) => self.release_check = ReleaseCheck::Current,
+                Ok(Err(error)) => {
+                    tracing::warn!("Release check failed: {error}");
+                    self.release_check = ReleaseCheck::Failed;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.release_check = ReleaseCheck::Failed,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let pending = matches!(self.release_check, ReleaseCheck::Pending(_));
+        let label = if pending { s().checking_updates } else { s().check_updates };
+        if button(ui, label, false, !pending).clicked() {
+            let (tx, rx) = mpsc::channel();
+            self.release_check = ReleaseCheck::Pending(rx);
+            std::thread::spawn(move || { let _ = tx.send(check_release()); });
+        }
+        match &self.release_check {
+            ReleaseCheck::Available(version) => {
+                ui.label(fill(s().new_version, &[version]));
+                ui.hyperlink_to(s().download, RELEASES_URL);
+            }
+            ReleaseCheck::Current => { ui.label(s().server_current); }
+            ReleaseCheck::Failed => { ui.colored_label(WARNING, s().check_failed); }
+            _ => {}
+        }
+    }
+
     fn pose_panel(&mut self, ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status) {
         ui.horizontal(|ui| {
             section_label(ui, s().live_pose);
@@ -204,6 +315,11 @@ impl App {
         axis_row(ui, "Yaw", yaw, yaw_range);
         axis_row(ui, "Pitch", pitch, pitch_range);
         axis_row(ui, "Roll", roll, 45.0);
+        ui.add_space(16.0);
+        self.release_controls(ui);
+        if button(ui, s().download_mobile, false, true).clicked() {
+            self.mobile_open = true;
+        }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.horizontal(|ui| {
@@ -375,7 +491,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
                     ui.label(RichText::new(sub).size(13.0).color(TEXT2));
-                    if let Some(text) = notice { ui.colored_label(AMBER, text); }
+                    if let Some(text) = notice { ui.colored_label(WARNING, text); }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if just_centered { s().centered } else { s().center };
@@ -386,7 +502,7 @@ impl App {
                     }
                     response.on_disabled_hover_text(s().phone_not_connected);
                     if update == Some(Update::Pc) && button(ui, s().download, false, true).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(DOWNLOAD_URL));
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(RELEASES_URL));
                     }
                 });
             });
@@ -433,7 +549,7 @@ fn draw_chain(ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, trackir_gam
         Status::Tracking | Status::OutputTaken(_) if snap.packets_per_second > 0 => {
             (GREEN, fill(s().per_second, &[&snap.packets_per_second]))
         }
-        Status::NoFace => (AMBER, s().hop_no_face.into()),
+        Status::NoFace => (WARNING, s().hop_no_face.into()),
         _ => (TEXT3, s().hop_waiting.into()),
     };
     let detected = trackir_game.and_then(|g| g.name.clone());
@@ -444,7 +560,7 @@ fn draw_chain(ui: &mut Ui, snap: &LivePoseSnapshot, status: &Status, trackir_gam
         _ => detected.map(|name| shorten(&name, 18)).unwrap_or_else(|| s().hop_game.into()),
     };
     let (game_color, game_sub) = match status {
-        Status::OutputTaken(name) => (AMBER, fill(s().hop_taken, &[name])),
+        Status::OutputTaken(name) => (WARNING, fill(s().hop_taken, &[name])),
         _ if trackir_game.is_some() => (GREEN, s().hop_reading.into()),
         _ => (TEXT3, s().hop_closed.into()),
     };
@@ -510,7 +626,7 @@ impl App {
                     .frame(Frame::new().fill(BG).inner_margin(Margin::same(24)))
                     .show(ctx, |ui| {
                         if let Some(update) = self.handle.update_needed() {
-                            ui.colored_label(AMBER, match update { Update::Phone => s().update_phone_sub, Update::Pc => s().update_pc_sub });
+                            ui.colored_label(WARNING, match update { Update::Phone => s().update_phone_sub, Update::Pc => s().update_pc_sub });
                         }
                         pairing_contents(ui, &address, qr.as_ref());
                     });
@@ -544,7 +660,7 @@ impl App {
                         let heading = if problems == 0 { s().no_problems.to_string() } else { fill(s().problems_found, &[&problems]) };
                         ui.label(RichText::new(heading).size(18.0).strong().color(TEXT));
                         if let Some(error) = &fix_error {
-                            ui.label(RichText::new(error).size(12.0).color(AMBER));
+                            ui.label(RichText::new(error).size(12.0).color(WARNING));
                         }
                         ui.add_space(10.0);
                         egui::ScrollArea::vertical().max_height(ui.available_height() - 52.0).show(ui, |ui| {
@@ -614,7 +730,7 @@ fn check_row(ui: &mut Ui, result: &DiagnosticCheckResult) -> bool {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                let (color, glyph) = if result.passed { (GREEN, "✔") } else { (AMBER, "!") };
+                let (color, glyph) = if result.passed { (GREEN, "✔") } else { (WARNING, "!") };
                 ui.painter().circle_filled(rect.center(), 11.0, color.gamma_multiply(0.15));
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), color);
                 ui.add_space(6.0);
@@ -782,4 +898,18 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &st
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_main_window_of_any_version() {
+        assert!(is_main_window_title(WINDOW_TITLE));
+        assert!(is_main_window_title("LookAhead Server v0.1.0"));
+        assert!(is_main_window_title("LookAhead"));
+        assert!(!is_main_window_title("LookAhead Server v"));
+        assert!(!is_main_window_title("Telefonu eşleştir"));
+    }
 }
