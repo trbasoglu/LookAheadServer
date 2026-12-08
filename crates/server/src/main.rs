@@ -133,7 +133,7 @@ async fn start_services() -> anyhow::Result<(Arc<ServerHandle>, Arc<Cleanup>)> {
     }
 
     let addr: SocketAddr = format!("0.0.0.0:{PORT}").parse()?;
-    let udp_receiver = UdpReceiver::new(Arc::clone(&pipeline), Arc::clone(&auth_key));
+    let udp_receiver = UdpReceiver::new(Arc::clone(&handle), Arc::clone(&auth_key));
     tokio::spawn(async move {
         if let Err(e) = udp_receiver.run(addr).await {
             tracing::error!("UDP Receiver error: {}", e);

@@ -1,11 +1,12 @@
 use crate::pipeline::PosePipeline;
-use crate::state::{PhoneCommand, ServerHandle};
+use crate::state::{PhoneCommand, ServerHandle, SessionGuard, Update};
 use crate::telemetry;
 use crate::trackir_game::TrackIrGame;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use lookahead_protocol::mapping::MappingConfig;
+use lookahead_protocol::packet::{COMPAT_LEVEL, MIN_PHONE_LEVEL, PROTOCOL_VERSION};
 use sha2::Sha256;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -75,8 +76,19 @@ async fn handle_client(
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
 
-    if read_line_timed(&mut reader, &mut line).await? == 0 || line.trim_end() != "HELLO v=2" {
+    if read_line_timed(&mut reader, &mut line).await? == 0 {
+        return Ok(());
+    }
+    let Some(version) = hello_version(&line) else {
         writer.write_all(b"DENIED\n").await?;
+        return Ok(());
+    };
+
+    if version != u32::from(PROTOCOL_VERSION) {
+        // Shown only beside the connection hint while no phone is connected, and only for a while,
+        // so an unauthenticated line cannot hide anything.
+        handle.note_version_mismatch(version, u32::from(PROTOCOL_VERSION));
+        writer.write_all(format!("DENIED v={PROTOCOL_VERSION}\n").as_bytes()).await?;
         return Ok(());
     }
 
@@ -117,11 +129,12 @@ async fn handle_client(
         return Ok(());
     }
 
-    writer.write_all(format!("OK name={}\n", percent_encode(crate::i18n::s().pc_name)).as_bytes()).await?;
+    let session = handle.phone_connected(peer);
+    let ok = format!("OK name={} level={COMPAT_LEVEL}\n", percent_encode(crate::i18n::s().pc_name));
+    writer.write_all(ok.as_bytes()).await?;
     writer.flush().await?;
     tracing::info!("Client authenticated over TCP");
 
-    let _session = handle.phone_connected(peer);
     let writer = Arc::new(Mutex::new(writer));
     let pusher = tokio::spawn(push_to_phone(
         Arc::clone(&writer),
@@ -129,7 +142,7 @@ async fn handle_client(
         handle.trackir_game.clone(),
         handle.subscribe_commands(),
     ));
-    let result = command_loop(&mut reader, &writer, &pipeline).await;
+    let result = command_loop(&mut reader, &writer, &pipeline, &session).await;
     pusher.abort();
     result
 }
@@ -217,8 +230,12 @@ async fn command_loop(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: &Mutex<OwnedWriteHalf>,
     pipeline: &PosePipeline,
+    session: &SessionGuard,
 ) -> anyhow::Result<()> {
     let mut line = String::new();
+    // Allow APP to arrive after the first heartbeat.
+    let mut level_known = false;
+    let mut ping_seen = false;
     loop {
         line.clear();
         let bytes_read = read_line_timed(reader, &mut line).await?;
@@ -227,7 +244,18 @@ async fn command_loop(
         }
 
         match line.trim() {
-            "PING" => writer.lock().await.write_all(b"PONG\n").await?,
+            "PING" => {
+                if ping_seen && !level_known {
+                    level_known = true;
+                    session.set_update(phone_update(0));
+                }
+                ping_seen = true;
+                writer.lock().await.write_all(b"PONG\n").await?
+            }
+            cmd if cmd == "APP" || cmd.starts_with("APP ") => {
+                level_known = true;
+                session.set_update(phone_update(app_level(cmd)));
+            }
             "CMD:CENTER" => {
                 tracing::info!("Center command received from phone");
                 pipeline.center().await;
@@ -242,6 +270,29 @@ async fn command_loop(
     }
 
     Ok(())
+}
+
+/// Which side to update for a phone at `level`: newer than us means this PC is behind; older is
+/// fine down to [MIN_PHONE_LEVEL].
+#[allow(clippy::absurd_extreme_comparisons)] // MIN_PHONE_LEVEL is 0 until a phone must update.
+fn phone_update(level: u32) -> Option<Update> {
+    match Update::needed(level, COMPAT_LEVEL) {
+        Some(Update::Phone) if level >= MIN_PHONE_LEVEL => None,
+        other => other,
+    }
+}
+
+/// The version in `HELLO v=<n>`, or None for anything else.
+fn hello_version(line: &str) -> Option<u32> {
+    line.trim_end().strip_prefix("HELLO v=")?.parse().ok()
+}
+
+/// The level in `APP level=<n>`; 0 when it is missing.
+fn app_level(cmd: &str) -> u32 {
+    cmd.split_whitespace()
+        .find_map(|part| part.strip_prefix("level="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 /// The phone URL-decodes the name, so everything but unreserved ASCII is escaped.
@@ -313,6 +364,20 @@ async fn parse_and_apply_settings(cmd: &str, pipeline: &PosePipeline) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_which_side_is_out_of_date() {
+        assert_eq!(hello_version("HELLO v=2\n"), Some(2));
+        assert_eq!(hello_version("GET / HTTP/1.1"), None);
+        assert_eq!(app_level("APP level=3"), 3);
+        assert_eq!(app_level("APP"), 0);
+        assert_eq!(Update::needed(0, 1), Some(Update::Phone));
+        assert_eq!(Update::needed(2, 1), Some(Update::Pc));
+        assert_eq!(Update::needed(1, 1), None);
+        assert_eq!(phone_update(0), None, "phones from before APP still work");
+        assert_eq!(phone_update(COMPAT_LEVEL), None);
+        assert_eq!(phone_update(COMPAT_LEVEL + 1), Some(Update::Pc));
+    }
 
     #[test]
     fn status_names_the_game_for_the_phone() {

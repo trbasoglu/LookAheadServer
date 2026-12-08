@@ -79,6 +79,8 @@ Windows'ta, depo kökünden:
 scripts\build-installer.cmd             :: derler ve dist\LookAhead-Setup-<sürüm>.exe üretir
 scripts\build-installer.cmd -SkipBuild  :: hazır target\release çıktısını paketler
 ```
+Bağımlılıklar değiştiğinde `python3 scripts/third_party_licenses.py` ile `THIRD-PARTY-LICENSES.txt` yeniden üretilir; kurulum paketi bu dosyayı program klasörüne koyar.
+
 Gerekenler: Rust (MSVC + Windows SDK) ve Inno Setup 6 (`winget install JRSoftware.InnoSetup`). Sürüm `Cargo.toml` içindeki `[workspace.package] version` değerinden alınır.
 
 Kurulum paketi yönetici izniyle Program Files'a kurar; güvenlik duvarı kuralını (UDP/TCP 4242) ekler, isteğe bağlı olarak Windows açılışında tepside başlatır ve HUD eklentisini Steam'deki ETS2/ATS'ye kopyalar. TrackIR yönlendirmesini sunucunun kendisi yapar; kaldırıcı önceki yönlendirmeyi (ör. opentrack) geri yükler. Paket imzasızdır, indirildiğinde SmartScreen uyarısı çıkar.
