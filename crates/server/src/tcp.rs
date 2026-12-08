@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn status_names_the_game_for_the_phone() {
-        let game = TrackIrGame { name: Some("Bus Simulator 21".into()) };
+        let game = TrackIrGame { name: Some("Bus Simulator 21".into()), exe: Some("BusSimulator21".into()), path: None };
         assert_eq!(status_line(Some(&game), false), "STATUS game=1 reading=1 name=Bus%20Simulator%2021\n");
         assert_eq!(status_line(None, true), "STATUS game=1 reading=0\n");
         assert_eq!(status_line(None, false), "STATUS game=0 reading=0\n");

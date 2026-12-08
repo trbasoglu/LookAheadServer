@@ -35,8 +35,8 @@ pub fn run(handle: Arc<ServerHandle>, cleanup: Arc<Cleanup>, start_hidden: bool)
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
-            .with_inner_size([940.0, 680.0])
-            .with_min_inner_size([900.0, 660.0])
+            .with_inner_size([940.0, 740.0])
+            .with_min_inner_size([900.0, 720.0])
             .with_visible(!start_hidden)
             .with_icon(app_icon()),
         ..Default::default()
@@ -68,6 +68,8 @@ struct App {
     /// The QR modules and the payload they encode, rebuilt when the address changes.
     qr: Option<(String, (usize, Vec<bool>))>,
     diagnostics: Option<Vec<DiagnosticCheckResult>>,
+    /// The window of games that support TrackIR is open.
+    games: bool,
     fix_error: Option<String>,
     autostart: (bool, Instant),
     centered_at: Option<Instant>,
@@ -107,6 +109,7 @@ impl App {
             pairing: None,
             qr: None,
             diagnostics: None,
+            games: false,
             fix_error: None,
             autostart: (autostart::is_enabled(), Instant::now()),
             centered_at: None,
@@ -141,6 +144,7 @@ impl eframe::App for App {
             match request {
                 UiRequest::ShowPairing => self.open_pairing(),
                 UiRequest::ShowDiagnostics => self.run_diagnostics(),
+                UiRequest::ShowGames => self.games = true,
             }
         }
 
@@ -170,6 +174,7 @@ impl eframe::App for App {
 
         self.pairing_window(ctx);
         self.diagnostics_window(ctx);
+        self.games_window(ctx, trackir_game.as_ref());
 
         ctx.request_repaint_after(Duration::from_millis(33));
     }
@@ -299,6 +304,10 @@ impl App {
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0_f32, DIVIDER));
             ui.add_space(10.0);
             language_row(ui);
+            ui.add_space(10.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0_f32, DIVIDER));
+            ui.add_space(10.0);
+            self.games_row(ui);
             if let Some(size) = logfile::size() {
                 ui.add_space(10.0);
                 ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0_f32, DIVIDER));
@@ -319,6 +328,21 @@ impl App {
             if cfg!(windows) && button(ui, s().hide_to_tray, false, true).clicked() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
             }
+        });
+    }
+
+    fn games_row(&mut self, ui: &mut Ui) {
+        let count = self.handle.known_games.list().len();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(s().games).size(14.0).color(TEXT));
+                ui.label(RichText::new(fill(s().games_count, &[&count])).size(12.0).color(TEXT2));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, s().show, false, true).clicked() {
+                    self.games = true;
+                }
+            });
         });
     }
 
@@ -562,6 +586,87 @@ impl App {
         } else if rerun {
             self.run_diagnostics();
         }
+    }
+}
+
+impl App {
+    fn games_window(&mut self, ctx: &egui::Context, running: Option<&TrackIrGame>) {
+        if !self.games {
+            return;
+        }
+        let games = self.handle.known_games.list();
+        let running_exe = running.and_then(|g| g.exe.clone());
+        let now = crate::known_games::now();
+        let mut close = false;
+        let mut forget = None;
+        ctx.show_viewport_immediate(
+            ViewportId::from_hash_of("games"),
+            ViewportBuilder::default()
+                .with_title(s().games)
+                .with_inner_size([480.0, 560.0])
+                .with_icon(app_icon()),
+            |ctx, _class| {
+                egui::CentralPanel::default()
+                    .frame(Frame::new().fill(BG).inner_margin(Margin::same(20)))
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(s().games_title).size(18.0).strong().color(TEXT));
+                        ui.label(RichText::new(s().games_desc).size(12.0).color(TEXT2));
+                        ui.add_space(12.0);
+                        if games.is_empty() {
+                            card(ui, |ui| {
+                                ui.label(RichText::new(s().games_empty).size(13.0).color(TEXT2));
+                            });
+                        }
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for game in &games {
+                                let is_running = running_exe.as_deref().is_some_and(|exe| exe.eq_ignore_ascii_case(&game.exe));
+                                if game_row(ui, game, is_running, now) {
+                                    forget = Some(game.exe.clone());
+                                }
+                                ui.add_space(8.0);
+                            }
+                        });
+                    });
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                }
+            },
+        );
+        if let Some(exe) = forget {
+            self.handle.known_games.forget(&exe);
+        }
+        if close {
+            self.games = false;
+        }
+    }
+}
+
+/// One saved game; true when its Remove button was clicked.
+fn game_row(ui: &mut Ui, game: &crate::known_games::KnownGame, running: bool, now: u64) -> bool {
+    let mut clicked = false;
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            status_dot(ui, if running { GREEN } else { TEXT3 });
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&game.name).size(14.0).strong().color(TEXT));
+                let seen = if running { s().playing_now.to_string() } else { seen_text(now, game.last_seen) };
+                let sub = format!("{} · {} · {}", game.exe, seen, fill(s().sessions, &[&game.sessions.max(1)]));
+                ui.label(RichText::new(sub).size(12.0).color(if running { GREEN } else { TEXT2 }));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clicked = button(ui, s().forget, false, !running).clicked();
+            });
+        });
+    });
+    clicked
+}
+
+/// `Last: today` / `yesterday` / `N days ago`, counted in whole days since `seen`.
+fn seen_text(now: u64, seen: u64) -> String {
+    match now.saturating_sub(seen) / 86_400 {
+        0 => s().seen_today.into(),
+        1 => s().seen_yesterday.into(),
+        days => fill(s().seen_days, &[&days]),
     }
 }
 

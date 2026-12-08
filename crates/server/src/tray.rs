@@ -10,6 +10,7 @@ use crate::state::Status;
 pub enum UiRequest {
     ShowPairing,
     ShowDiagnostics,
+    ShowGames,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -108,6 +109,7 @@ mod imp {
         let open = MenuItem::new(s().tray_open, true, None);
         let pair = MenuItem::new(s().tray_pair, true, None);
         let center = MenuItem::new(s().center, true, None);
+        let games = MenuItem::new(s().games, true, None);
         let diagnose = MenuItem::new(s().why_not_working, true, None);
         let autostart_item = CheckMenuItem::new(s().autostart, true, autostart::is_enabled(), None);
         let quit = MenuItem::new(s().tray_quit, true, None);
@@ -119,6 +121,7 @@ mod imp {
             &open,
             &pair,
             &center,
+            &games,
             &diagnose,
             &autostart_item,
             &PredefinedMenuItem::separator(),
@@ -161,6 +164,9 @@ mod imp {
                     let _ = tc.requests.send(UiRequest::ShowPairing);
                 } else if id == *center.id() {
                     tc.handle.center();
+                } else if id == *games.id() {
+                    show_window(&tc);
+                    let _ = tc.requests.send(UiRequest::ShowGames);
                 } else if id == *diagnose.id() {
                     show_window(&tc);
                     let _ = tc.requests.send(UiRequest::ShowDiagnostics);
@@ -180,6 +186,7 @@ mod imp {
                 open.set_text(s().tray_open);
                 pair.set_text(s().tray_pair);
                 center.set_text(s().center);
+                games.set_text(s().games);
                 diagnose.set_text(s().why_not_working);
                 autostart_item.set_text(s().autostart);
                 quit.set_text(s().tray_quit);
