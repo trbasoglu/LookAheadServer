@@ -274,7 +274,6 @@ async fn command_loop(
 
 /// Which side to update for a phone at `level`: newer than us means this PC is behind; older is
 /// fine down to [MIN_PHONE_LEVEL].
-#[allow(clippy::absurd_extreme_comparisons)] // MIN_PHONE_LEVEL is 0 until a phone must update.
 fn phone_update(level: u32) -> Option<Update> {
     match Update::needed(level, COMPAT_LEVEL) {
         Some(Update::Phone) if level >= MIN_PHONE_LEVEL => None,
@@ -374,7 +373,8 @@ mod tests {
         assert_eq!(Update::needed(0, 1), Some(Update::Phone));
         assert_eq!(Update::needed(2, 1), Some(Update::Pc));
         assert_eq!(Update::needed(1, 1), None);
-        assert_eq!(phone_update(0), None, "phones from before APP still work");
+        assert_eq!(phone_update(0), Some(Update::Phone), "phones from before APP lack the bus class");
+        assert_eq!(phone_update(1), Some(Update::Phone), "level-1 phones lack the bus class");
         assert_eq!(phone_update(COMPAT_LEVEL), None);
         assert_eq!(phone_update(COMPAT_LEVEL + 1), Some(Update::Pc));
     }
