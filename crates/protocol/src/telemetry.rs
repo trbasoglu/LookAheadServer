@@ -9,12 +9,13 @@ pub const GAME_UNKNOWN: u32 = 0;
 pub const GAME_ETS2: u32 = 1;
 pub const GAME_ATS: u32 = 2;
 
-/// Values of [`TelemetrySharedData::vehicle_class`]. A truck is 0, which is also what a plugin
-/// that predates the field leaves there.
-pub const VEHICLE_TRUCK: u32 = 0;
+/// Values of [`TelemetrySharedData::vehicle_class`]. Zero also covers older plugins that labelled every unrecognised vehicle a truck.
+pub const VEHICLE_UNKNOWN: u32 = 0;
 pub const VEHICLE_PICKUP: u32 = 1;
 pub const VEHICLE_SUV: u32 = 2;
 pub const VEHICLE_CAR: u32 = 3;
+pub const VEHICLE_BUS: u32 = 4;
+pub const VEHICLE_TRUCK: u32 = 5;
 
 /// All values are SCS SDK units: m/s, meters, seconds, km, minutes.
 #[repr(C)]

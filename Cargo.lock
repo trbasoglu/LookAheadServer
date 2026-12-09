@@ -1883,7 +1883,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lookahead-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "byteorder",
  "hmac",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "lookahead-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2153,7 +2153,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "npclient"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lookahead-protocol",
  "tracing",
@@ -3293,7 +3293,7 @@ checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 
 [[package]]
 name = "telemetry-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lookahead-protocol",
  "windows",

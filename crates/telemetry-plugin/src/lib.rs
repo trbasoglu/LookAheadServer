@@ -8,10 +8,10 @@
 
 use lookahead_protocol::telemetry::{
     TelemetrySharedData, GAME_ATS, GAME_ETS2, GAME_UNKNOWN, TELEMETRY_SHM_VERSION,
-    TRAILER_BODY_TYPE_LEN, VEHICLE_CAR, VEHICLE_PICKUP, VEHICLE_SUV, VEHICLE_TRUCK,
+    TRAILER_BODY_TYPE_LEN, VEHICLE_BUS, VEHICLE_CAR, VEHICLE_PICKUP, VEHICLE_SUV, VEHICLE_TRUCK, VEHICLE_UNKNOWN,
 };
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 type scs_result_t = i32;
@@ -60,6 +60,9 @@ const SCS_ATTR_BODY_TYPE: &[u8] = b"body.type";
 const SCS_ATTR_BRAND_ID: &[u8] = b"brand_id";
 const SCS_ATTR_ID: &[u8] = b"id";
 const SCS_ATTR_NAME: &[u8] = b"name";
+/// Present on vehicles with a separate, suspended cab. Only logged for now, to learn whether it
+/// tells coaches (one rigid body) from trucks without naming each mod.
+const SCS_ATTR_CABIN_POSITION: &[u8] = b"cabin.position";
 /// `SCS_TELEMETRY_CONFIG_ATTRIBUTE_rpm_limit`, documented as a float on the truck config.
 const SCS_ATTR_RPM_LIMIT: &[u8] = b"rpm.limit";
 /// Upper bound on attribute entries walked per event, so a missing terminator cannot loop forever.
@@ -230,7 +233,9 @@ static BODY_TYPE: Mutex<[u8; TRAILER_BODY_TYPE_LEN]> = Mutex::new([0; TRAILER_BO
 /// `f32` bits of the engine rpm limit (redline) from the truck configuration. 0 = not reported;
 /// never a guessed default, so the phone can hide RPM features entirely.
 static ENGINE_RPM_MAX: AtomicU32 = AtomicU32::new(0);
-static VEHICLE_CLASS: AtomicU32 = AtomicU32::new(VEHICLE_TRUCK);
+static BUS_JOB: AtomicBool = AtomicBool::new(false);
+static CARGO_JOB: AtomicBool = AtomicBool::new(false);
+static BASE_VEHICLE_CLASS: AtomicU32 = AtomicU32::new(VEHICLE_UNKNOWN);
 /// The game's log function, kept for reporting which vehicle was recognised.
 static GAME_LOG: Mutex<scs_log_t> = Mutex::new(None);
 
@@ -336,7 +341,7 @@ fn snapshot(active: bool) -> TelemetrySharedData {
         truck_wheelbase_m: f32::from_bits(WHEELBASE.load(Ordering::Relaxed)),
         engine_rpm: field_f32(FIELD_ENGINE_RPM),
         engine_rpm_max: f32::from_bits(ENGINE_RPM_MAX.load(Ordering::Relaxed)),
-        vehicle_class: VEHICLE_CLASS.load(Ordering::Relaxed),
+        vehicle_class: current_vehicle_class(),
         // try_lock: a stale body type for one frame beats stalling the game's frame-end callback.
         trailer_body_type: BODY_TYPE.try_lock().map(|g| *g).unwrap_or_default(),
         ..Default::default()
@@ -469,6 +474,7 @@ struct VehicleIdentity {
     brand_id: String,
     id: String,
     name: String,
+    has_cabin: bool,
 }
 
 unsafe fn parse_vehicle_identity(mut attr: *const scs_named_value_t) -> VehicleIdentity {
@@ -476,6 +482,9 @@ unsafe fn parse_vehicle_identity(mut attr: *const scs_named_value_t) -> VehicleI
     for _ in 0..SCS_MAX_CONFIG_ATTRIBUTES {
         let Some(a) = attr.as_ref() else { break };
         let Some(name) = attr_name(a) else { break };
+        if name == SCS_ATTR_CABIN_POSITION {
+            identity.has_cabin = true;
+        }
         let field = match name {
             SCS_ATTR_BRAND_ID => Some(&mut identity.brand_id),
             SCS_ATTR_ID => Some(&mut identity.id),
@@ -490,15 +499,27 @@ unsafe fn parse_vehicle_identity(mut attr: *const scs_named_value_t) -> VehicleI
     identity
 }
 
-/// The cars of ATS's "Road Trip: Ford" pack, which the SDK reports as trucks. The model has to be
-/// named: Ford also builds a truck (the F-MAX), so the make alone says nothing. Anything not listed
-/// stays a truck.
+/// ETS2's own coaches, by the `id` the truck configuration reports (seen in game.log.txt, 1.62).
+/// The SDK has no vehicle type, so a coach in free drive is only known by name. Mod coaches are
+/// not listed: they fall back to the bus job and the axle span in [`vehicle_class`].
+const ETS2_COACH_IDS: &[&str] = &[
+    "vehicle.scania.touring_23",
+    "vehicle.volvo.9700_23",
+    "vehicle.man.lions_24",
+];
+
+/// What the identity alone says: ETS2's coaches and the cars of ATS's "Road Trip: Ford" pack,
+/// which the SDK reports as trucks. A Ford has to be named by model: Ford also builds a truck (the
+/// F-MAX), so the make alone says nothing. Other identities stay unclassified.
 fn classify_vehicle(identity: &VehicleIdentity) -> u32 {
+    if ETS2_COACH_IDS.iter().any(|id| identity.id.eq_ignore_ascii_case(id)) {
+        return VEHICLE_BUS;
+    }
     let plain = |s: &str| -> String {
         s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
     };
     if !plain(&identity.brand_id).starts_with("ford") {
-        return VEHICLE_TRUCK;
+        return VEHICLE_UNKNOWN;
     }
     let model = format!("{} {}", plain(&identity.id), plain(&identity.name));
     let is = |word: &str| model.contains(word);
@@ -509,22 +530,73 @@ fn classify_vehicle(identity: &VehicleIdentity) -> u32 {
     } else if is("mustang") || is("crownvic") {
         VEHICLE_CAR
     } else {
-        VEHICLE_TRUCK
+        VEHICLE_UNKNOWN
     }
 }
 
-/// Writes what was recognised to the game's log (`game.log.txt`).
-unsafe fn log_vehicle(identity: &VehicleIdentity, class: u32) {
+/// Front-to-rear axle span above which an unnamed ETS2 vehicle in free drive is taken for a coach.
+/// Only mod vehicles reach this rule. Kept high: a long 3-axle coach clears it, while 2-axle mod
+/// coaches (about 6 m) do not and long rigid mod trucks may. The connected-trailer flag is no help,
+/// as even a coach can report one.
+const FREE_DRIVE_COACH_SPAN_M: f32 = 7.0;
+
+/// A named vehicle wins. Otherwise a bus job (SDK 1.17) means a coach and a cargo job means a
+/// truck, whoever made the vehicle; only free drive is left to the axle span.
+fn vehicle_class(game: u32, base: u32, bus_job: bool, cargo_job: bool, span: f32) -> u32 {
+    if base != VEHICLE_UNKNOWN {
+        base
+    } else if bus_job {
+        VEHICLE_BUS
+    } else if cargo_job {
+        VEHICLE_TRUCK
+    } else if game == GAME_ETS2 && span.is_finite() && span >= FREE_DRIVE_COACH_SPAN_M {
+        VEHICLE_BUS
+    } else {
+        VEHICLE_UNKNOWN
+    }
+}
+
+fn current_vehicle_class() -> u32 {
+    vehicle_class(
+        GAME.load(Ordering::Relaxed),
+        BASE_VEHICLE_CLASS.load(Ordering::Relaxed),
+        BUS_JOB.load(Ordering::Relaxed),
+        CARGO_JOB.load(Ordering::Relaxed),
+        f32::from_bits(WHEELBASE.load(Ordering::Relaxed)),
+    )
+}
+
+/// Writes one line to the game's log (`game.log.txt`).
+unsafe fn log_line(line: String) {
     let Some(log) = GAME_LOG.lock().ok().and_then(|g| *g) else {
         return;
     };
-    let line = format!(
-        "LookAhead: vehicle brand_id={} id={} name={} class={}",
-        identity.brand_id, identity.id, identity.name, class
-    );
     if let Ok(line) = std::ffi::CString::new(line) {
         log(SCS_LOG_TYPE_MESSAGE, line.as_ptr());
     }
+}
+
+/// Logs what was recognised, with the inputs behind it, so a new vehicle can be added from the log.
+unsafe fn log_vehicle(identity: &VehicleIdentity, wheelbase: f32) {
+    log_line(format!(
+        "LookAhead: vehicle brand_id={} id={} name={} wheelbase={:.2} cabin={} class={}",
+        identity.brand_id,
+        identity.id,
+        identity.name,
+        wheelbase,
+        u8::from(identity.has_cabin),
+        current_vehicle_class()
+    ));
+}
+
+/// Logs a job starting or ending, since it can change the class after the vehicle line.
+unsafe fn log_job(kind: &str, active: bool) {
+    log_line(format!(
+        "LookAhead: {}={} class={}",
+        kind,
+        u8::from(active),
+        current_vehicle_class()
+    ));
 }
 
 /// Parses a trailer configuration into the NUL-padded body type; all zeros when absent or empty.
@@ -563,9 +635,21 @@ unsafe fn on_configuration(info: *const c_void) {
             WHEELBASE.store(wheels.wheelbase().to_bits(), Ordering::Relaxed);
             ENGINE_RPM_MAX.store(rpm_limit.to_bits(), Ordering::Relaxed);
             let identity = parse_vehicle_identity(cfg.attributes);
-            let class = classify_vehicle(&identity);
-            VEHICLE_CLASS.store(class, Ordering::Relaxed);
-            log_vehicle(&identity, class);
+            BASE_VEHICLE_CLASS.store(classify_vehicle(&identity), Ordering::Relaxed);
+            log_vehicle(&identity, wheels.wheelbase());
+        }
+        // The SDK sends an empty attribute array when the corresponding job ends.
+        b"bus_job" => {
+            let active = !(*cfg.attributes).name.is_null();
+            if BUS_JOB.swap(active, Ordering::Relaxed) != active {
+                log_job("bus_job", active);
+            }
+        }
+        b"job" => {
+            let active = !(*cfg.attributes).name.is_null();
+            if CARGO_JOB.swap(active, Ordering::Relaxed) != active {
+                log_job("job", active);
+            }
         }
         // "trailer" is the backward-compatible alias of "trailer.0"; trailer.1..9 are ignored.
         SCS_CONFIG_ID_TRAILER | SCS_CONFIG_ID_TRAILER_0 => {
@@ -631,7 +715,9 @@ pub unsafe extern "system" fn scs_telemetry_init(
     WHEEL_COUNT.store(0, Ordering::Relaxed);
     WHEELBASE.store(0, Ordering::Relaxed);
     ENGINE_RPM_MAX.store(0, Ordering::Relaxed);
-    VEHICLE_CLASS.store(VEHICLE_TRUCK, Ordering::Relaxed);
+    BUS_JOB.store(false, Ordering::Relaxed);
+    CARGO_JOB.store(false, Ordering::Relaxed);
+    BASE_VEHICLE_CLASS.store(VEHICLE_UNKNOWN, Ordering::Relaxed);
     if let Ok(mut guard) = GAME_LOG.lock() {
         *guard = params.common.log;
     }
@@ -971,28 +1057,102 @@ mod tests {
             VehicleIdentity {
                 brand_id: "ford".into(),
                 id: "vehicle.ford.f_150".into(),
-                name: "F-150".into()
+                name: "F-150".into(),
+                has_cabin: false,
             }
         );
         assert_eq!(classify_vehicle(&identity), VEHICLE_PICKUP);
     }
 
     #[test]
-    fn only_the_named_ford_cars_leave_the_truck_class() {
+    fn cabin_position_marks_a_separate_cab() {
+        let attrs = [
+            named_string(c"brand_id", c"scania"),
+            named_fvec_z(c"cabin.position", 1.2),
+            terminator(),
+        ];
+        assert!(unsafe { parse_vehicle_identity(attrs.as_ptr()) }.has_cabin);
+        let attrs = [named_string(c"brand_id", c"scania"), terminator()];
+        assert!(!unsafe { parse_vehicle_identity(attrs.as_ptr()) }.has_cabin);
+    }
+
+    #[test]
+    fn ets2_coaches_are_known_by_id() {
+        let class = |brand: &str, id: &str| {
+            classify_vehicle(&VehicleIdentity {
+                brand_id: brand.into(),
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        // The ids are the ones ETS2 1.62 wrote to game.log.txt.
+        assert_eq!(class("scania", "vehicle.scania.touring_23"), VEHICLE_BUS);
+        assert_eq!(class("volvo", "vehicle.volvo.9700_23"), VEHICLE_BUS);
+        assert_eq!(class("man", "vehicle.man.lions_24"), VEHICLE_BUS);
+        assert_eq!(class("man", "VEHICLE.MAN.LIONS_24"), VEHICLE_BUS);
+        // Their makes also build trucks, so the make alone is not enough.
+        assert_eq!(class("scania", "vehicle.scania.s_2016"), VEHICLE_UNKNOWN);
+        assert_eq!(class("volvo", "vehicle.volvo.fh16_2012"), VEHICLE_UNKNOWN);
+    }
+
+    #[test]
+    fn named_vehicles_win_and_jobs_decide_before_the_axle_span() {
+        // A named coach stays a coach in free drive however short its axle span.
+        assert_eq!(vehicle_class(GAME_ETS2, VEHICLE_BUS, false, false, 6.0), VEHICLE_BUS);
+        // A mod coach on a bus job, whatever its span.
+        assert_eq!(vehicle_class(GAME_ETS2, VEHICLE_UNKNOWN, true, false, 6.0), VEHICLE_BUS);
+        // A long mod truck hauling cargo is not mistaken for a coach.
+        assert_eq!(vehicle_class(GAME_ETS2, VEHICLE_UNKNOWN, false, true, 7.5), VEHICLE_TRUCK);
+        // Free drive: only the span is left.
+        assert_eq!(vehicle_class(GAME_ETS2, VEHICLE_UNKNOWN, false, false, 7.0), VEHICLE_BUS);
+        assert_eq!(vehicle_class(GAME_ETS2, VEHICLE_UNKNOWN, false, false, 6.99), VEHICLE_UNKNOWN);
+        assert_eq!(vehicle_class(GAME_ETS2, VEHICLE_UNKNOWN, false, false, f32::NAN), VEHICLE_UNKNOWN);
+        // ATS has no coaches; its long-nosed tractors exceed the span.
+        assert_eq!(vehicle_class(GAME_ATS, VEHICLE_UNKNOWN, false, false, 7.91), VEHICLE_UNKNOWN);
+        assert_eq!(vehicle_class(GAME_ATS, VEHICLE_CAR, false, true, 2.9), VEHICLE_CAR);
+    }
+
+    #[test]
+    fn unrecognised_identities_remain_unknown() {
         let class = |brand: &str, id: &str, name: &str| {
             classify_vehicle(&VehicleIdentity {
                 brand_id: brand.into(),
                 id: id.into(),
                 name: name.into(),
+                ..Default::default()
             })
         };
         assert_eq!(class("ford", "", "Bronco"), VEHICLE_SUV);
         assert_eq!(class("ford", "vehicle.ford.mustang_67", ""), VEHICLE_CAR);
         assert_eq!(class("ford", "", "Crown Victoria"), VEHICLE_CAR);
-        assert_eq!(class("ford", "vehicle.ford.fmax", "F-MAX"), VEHICLE_TRUCK);
-        assert_eq!(class("peterbilt", "vehicle.peterbilt.389", "389"), VEHICLE_TRUCK);
-        assert_eq!(class("mod", "", "Bronco"), VEHICLE_TRUCK);
-        assert_eq!(class("", "", ""), VEHICLE_TRUCK);
+        assert_eq!(class("ford", "vehicle.ford.fmax", "F-MAX"), VEHICLE_UNKNOWN);
+        assert_eq!(class("peterbilt", "vehicle.peterbilt.389", "389"), VEHICLE_UNKNOWN);
+        assert_eq!(class("mod", "", "Bronco"), VEHICLE_UNKNOWN);
+        assert_eq!(class("", "", ""), VEHICLE_UNKNOWN);
+    }
+
+    #[test]
+    fn ets2_coach_with_connected_trailer_in_free_drive_and_on_a_route() {
+        fn configure(id: &CStr, attrs: &[scs_named_value_t]) {
+            let config = scs_telemetry_configuration_t { id: id.as_ptr(), attributes: attrs.as_ptr() };
+            unsafe { on_configuration((&config as *const scs_telemetry_configuration_t).cast()) };
+        }
+        GAME.store(GAME_ETS2, Ordering::Relaxed);
+        FIELDS[FIELD_TRAILER_CONNECTED].store(1, Ordering::Relaxed);
+        let coach = [named_fvec_z(c"wheel.position", -3.0), named_fvec_z(c"wheel.position", 4.91), terminator()];
+        configure(c"truck", &coach);
+        let free_drive = snapshot(true);
+        assert_eq!(free_drive.trailer_connected, 1);
+        assert_eq!(free_drive.vehicle_class, VEHICLE_BUS);
+        configure(c"job", &[named_string(c"cargo.id", c"logs"), terminator()]);
+        assert_eq!(snapshot(true).vehicle_class, VEHICLE_TRUCK);
+        configure(c"job", &[terminator()]);
+        configure(c"bus_job", &[named_u32(c"bus.stages.count", 3), terminator()]);
+        configure(c"truck", &[named_string(c"id", c"unknown"), terminator()]);
+        assert_eq!(snapshot(true).vehicle_class, VEHICLE_BUS);
+        configure(c"bus_job", &[terminator()]);
+        assert_eq!(snapshot(true).vehicle_class, VEHICLE_UNKNOWN);
+        assert_eq!(vehicle_class(GAME_ATS, VEHICLE_UNKNOWN, false, false, 7.91), VEHICLE_UNKNOWN);
     }
 
     #[test]

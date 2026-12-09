@@ -8,11 +8,15 @@ pub const PROTOCOL_VERSION: u8 = 2;
 /// Raise together with `COMPAT_LEVEL` in the phone app when a release needs the other side updated
 /// too. The two release numbers are independent, so they cannot be compared. Releases from before
 /// this existed send nothing and count as 0.
-pub const COMPAT_LEVEL: u32 = 1;
+///
+/// 2: the PC names the vehicle class (`bus`, `freight_truck`, `unknown`) and the phone no longer
+/// guesses a coach from the axle span, so neither side works right with a level-1 partner.
+pub const COMPAT_LEVEL: u32 = 2;
 
-/// The oldest phone level this PC still works fully with. Level 0 phones (no `APP` line) only lack
-/// the update notices, so they are not told to update. Raise it when a phone must be updated.
-pub const MIN_PHONE_LEVEL: u32 = 0;
+/// The oldest phone level this PC still works fully with. Raise it when a phone must be updated.
+/// Level 2: older phones do not know the `bus` class and draw a coach that reports a connected
+/// trailer as a box trailer.
+pub const MIN_PHONE_LEVEL: u32 = 2;
 pub const PACKET_HEADER_SIZE: usize = 1 + 1 + 4 + 8; // 14
 pub const PACKET_PAYLOAD_SIZE: usize = (6 * 4) + 1;  // 25
 pub const HMAC_SIZE: usize = 8;
