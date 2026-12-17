@@ -19,6 +19,7 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
+ab_glyph.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 qrcode.workspace = true

@@ -3,6 +3,7 @@
 
 mod autostart;
 mod diagnostics;
+mod fonts;
 mod i18n;
 mod icon;
 mod logfile;

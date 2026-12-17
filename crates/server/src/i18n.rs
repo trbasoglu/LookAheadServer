@@ -3,56 +3,201 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+mod cs;
+mod da;
+mod es_419;
+mod fi;
+mod hu;
+mod id;
+mod it;
+mod ja;
+mod ko;
+mod nb;
+mod nl;
+mod pl;
+mod pt_br;
+mod ro;
+mod ru;
+mod sk;
+mod sv;
+mod uk;
+mod vi;
+mod zh_hans;
+
+/// The phone app's languages, in the order of its list. Arabic, Hebrew, Hindi and Thai are left
+/// out: egui neither joins letters nor lays text out right to left, so the window would show them
+/// garbled. Those systems get English.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
-    Tr,
-    En,
-    Fr,
+    Id,
+    Cs,
+    Da,
     De,
+    En,
     Es,
+    EsLa,
+    Fr,
+    It,
+    Hu,
+    Nl,
+    Nb,
+    Pl,
+    PtBr,
+    Ro,
+    Sk,
+    Fi,
+    Sv,
+    Vi,
+    Tr,
+    Ru,
+    Uk,
+    Ja,
+    ZhHans,
+    Ko,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 5] = [Lang::Tr, Lang::En, Lang::Fr, Lang::De, Lang::Es];
+    /// In the order of the enum: [current] finds a language by its number.
+    pub const ALL: [Lang; 25] = [
+        Lang::Id,
+        Lang::Cs,
+        Lang::Da,
+        Lang::De,
+        Lang::En,
+        Lang::Es,
+        Lang::EsLa,
+        Lang::Fr,
+        Lang::It,
+        Lang::Hu,
+        Lang::Nl,
+        Lang::Nb,
+        Lang::Pl,
+        Lang::PtBr,
+        Lang::Ro,
+        Lang::Sk,
+        Lang::Fi,
+        Lang::Sv,
+        Lang::Vi,
+        Lang::Tr,
+        Lang::Ru,
+        Lang::Uk,
+        Lang::Ja,
+        Lang::ZhHans,
+        Lang::Ko,
+    ];
 
     pub fn code(self) -> &'static str {
         match self {
-            Lang::Tr => "tr",
-            Lang::En => "en",
-            Lang::Fr => "fr",
+            Lang::Id => "id",
+            Lang::Cs => "cs",
+            Lang::Da => "da",
             Lang::De => "de",
+            Lang::En => "en",
             Lang::Es => "es",
+            Lang::EsLa => "es-419",
+            Lang::Fr => "fr",
+            Lang::It => "it",
+            Lang::Hu => "hu",
+            Lang::Nl => "nl",
+            Lang::Nb => "nb",
+            Lang::Pl => "pl",
+            Lang::PtBr => "pt-BR",
+            Lang::Ro => "ro",
+            Lang::Sk => "sk",
+            Lang::Fi => "fi",
+            Lang::Sv => "sv",
+            Lang::Vi => "vi",
+            Lang::Tr => "tr",
+            Lang::Ru => "ru",
+            Lang::Uk => "uk",
+            Lang::Ja => "ja",
+            Lang::ZhHans => "zh-Hans",
+            Lang::Ko => "ko",
         }
     }
 
     /// Shown in the language picker in the language itself.
     pub fn native_name(self) -> &'static str {
         match self {
-            Lang::Tr => "Türkçe",
-            Lang::En => "English",
-            Lang::Fr => "Français",
+            Lang::Id => "Bahasa Indonesia",
+            Lang::Cs => "Čeština",
+            Lang::Da => "Dansk",
             Lang::De => "Deutsch",
+            Lang::En => "English",
             Lang::Es => "Español",
+            Lang::EsLa => "Español (Latinoamérica)",
+            Lang::Fr => "Français",
+            Lang::It => "Italiano",
+            Lang::Hu => "Magyar",
+            Lang::Nl => "Nederlands",
+            Lang::Nb => "Norsk bokmål",
+            Lang::Pl => "Polski",
+            Lang::PtBr => "Português (Brasil)",
+            Lang::Ro => "Română",
+            Lang::Sk => "Slovenčina",
+            Lang::Fi => "Suomi",
+            Lang::Sv => "Svenska",
+            Lang::Vi => "Tiếng Việt",
+            Lang::Tr => "Türkçe",
+            Lang::Ru => "Русский",
+            Lang::Uk => "Українська",
+            Lang::Ja => "日本語",
+            Lang::ZhHans => "简体中文",
+            Lang::Ko => "한국어",
         }
     }
 
+    /// The language for a locale name such as `tr-TR` or `es_MX.UTF-8`, or a saved [Self::code].
     pub fn from_code(code: &str) -> Option<Lang> {
-        let primary = code.split(['-', '_', '.']).next()?.to_ascii_lowercase();
-        Lang::ALL.into_iter().find(|l| l.code() == primary)
+        let code = code.to_ascii_lowercase();
+        let mut parts = code.split(['-', '_', '.']);
+        let primary = parts.next()?;
+        let rest: Vec<&str> = parts.collect();
+        match primary {
+            // Any country but Spain.
+            "es" if rest.iter().any(|part| *part == "419" || (part.len() == 2 && *part != "es")) => Some(Lang::EsLa),
+            // Traditional Chinese is a different script.
+            "zh" if rest.iter().any(|part| ["hant", "tw", "hk", "mo"].contains(part)) => None,
+            "zh" => Some(Lang::ZhHans),
+            "pt" => Some(Lang::PtBr),
+            "no" | "nn" => Some(Lang::Nb),
+            "in" => Some(Lang::Id),
+            _ => Lang::ALL.into_iter().find(|lang| lang.code() == primary),
+        }
     }
 
     fn strings(self) -> &'static Strings {
         match self {
-            Lang::Tr => &TR,
-            Lang::En => &EN,
-            Lang::Fr => &FR,
+            Lang::Id => &id::STRINGS,
+            Lang::Cs => &cs::STRINGS,
+            Lang::Da => &da::STRINGS,
             Lang::De => &DE,
+            Lang::En => &EN,
             Lang::Es => &ES,
+            Lang::EsLa => &es_419::STRINGS,
+            Lang::Fr => &FR,
+            Lang::It => &it::STRINGS,
+            Lang::Hu => &hu::STRINGS,
+            Lang::Nl => &nl::STRINGS,
+            Lang::Nb => &nb::STRINGS,
+            Lang::Pl => &pl::STRINGS,
+            Lang::PtBr => &pt_br::STRINGS,
+            Lang::Ro => &ro::STRINGS,
+            Lang::Sk => &sk::STRINGS,
+            Lang::Fi => &fi::STRINGS,
+            Lang::Sv => &sv::STRINGS,
+            Lang::Vi => &vi::STRINGS,
+            Lang::Tr => &TR,
+            Lang::Ru => &ru::STRINGS,
+            Lang::Uk => &uk::STRINGS,
+            Lang::Ja => &ja::STRINGS,
+            Lang::ZhHans => &zh_hans::STRINGS,
+            Lang::Ko => &ko::STRINGS,
         }
     }
 }
 
-static CURRENT: AtomicU8 = AtomicU8::new(1);
+static CURRENT: AtomicU8 = AtomicU8::new(Lang::En as u8);
 
 pub fn current() -> Lang {
     Lang::ALL[CURRENT.load(Ordering::Relaxed) as usize]
@@ -77,8 +222,7 @@ pub fn set(lang: Lang) {
 }
 
 fn apply(lang: Lang) {
-    let index = Lang::ALL.iter().position(|l| *l == lang).unwrap_or(1);
-    CURRENT.store(index as u8, Ordering::Relaxed);
+    CURRENT.store(lang as u8, Ordering::Relaxed);
 }
 
 /// Replaces each `{}` in `template` with the next argument.
@@ -169,6 +313,7 @@ mod platform {
 
 /// Every user-visible text. `{}` marks are filled in order with [`fill`].
 #[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct Strings {
     pub pc_name: &'static str,
     pub other_program: &'static str,
@@ -566,7 +711,7 @@ pub static FR: Strings = Strings {
     download_mobile: "Télécharger l’application mobile",
     pair_phone: "Associer le téléphone",
     why_not_working: "Pourquoi ça ne marche pas ?",
-    hide_to_tray: "Réduire dans la barre",
+    hide_to_tray: "Masquer",
     status_tracking: "Téléphone connecté · Pose reçue",
     status_no_face: "Téléphone connecté · Recherche du visage",
     status_waiting: "En attente du téléphone",
@@ -902,6 +1047,12 @@ pub static ES: Strings = Strings {
     d_hud_none: "Sin datos del juego. Si el juego está abierto, el plugin no está instalado: cierra el juego, vuelve a ejecutar el instalador y marca el plugin HUD.",
 };
 
+/// Every text of `lang` by its field name.
+#[cfg(test)]
+pub(crate) fn all_strings(lang: Lang) -> std::collections::BTreeMap<String, String> {
+    serde_json::from_value(serde_json::to_value(lang.strings()).unwrap()).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,34 +1067,32 @@ mod tests {
     fn parses_locale_codes() {
         assert_eq!(Lang::from_code("tr-TR"), Some(Lang::Tr));
         assert_eq!(Lang::from_code("de_DE.UTF-8"), Some(Lang::De));
-        assert_eq!(Lang::from_code("it-IT"), None);
+        assert_eq!(Lang::from_code("es-ES"), Some(Lang::Es));
+        assert_eq!(Lang::from_code("es"), Some(Lang::Es));
+        assert_eq!(Lang::from_code("es_MX.UTF-8"), Some(Lang::EsLa));
+        assert_eq!(Lang::from_code("pt-PT"), Some(Lang::PtBr));
+        assert_eq!(Lang::from_code("nn-NO"), Some(Lang::Nb));
+        assert_eq!(Lang::from_code("zh-CN"), Some(Lang::ZhHans));
+        assert_eq!(Lang::from_code("zh-Hant-TW"), None);
+        assert_eq!(Lang::from_code("ar-SA"), None);
+    }
+
+    #[test]
+    fn every_language_is_found_by_its_number_and_saved_code() {
+        for (number, lang) in Lang::ALL.into_iter().enumerate() {
+            assert_eq!(lang as usize, number);
+            assert_eq!(Lang::from_code(lang.code()), Some(lang));
+        }
     }
 
     #[test]
     fn every_language_keeps_the_same_placeholders() {
         let count = |s: &str| s.matches("{}").count();
+        let english = all_strings(Lang::En);
         for lang in Lang::ALL {
-            let (a, b) = (&TR, lang.strings());
-            for (x, y) in [
-                (a.per_second, b.per_second),
-                (a.jitter, b.jitter),
-                (a.d_link_bad, b.d_link_bad),
-                (a.status_taken, b.status_taken),
-                (a.this_pc, b.this_pc),
-                (a.press_start_at, b.press_start_at),
-                (a.taken_sub, b.taken_sub),
-                (a.last_connection_minutes, b.last_connection_minutes),
-                (a.limit, b.limit),
-                (a.hop_taken, b.hop_taken),
-                (a.fix_failed, b.fix_failed),
-                (a.problems_found, b.problems_found),
-                (a.d_redirect_no_slash, b.d_redirect_no_slash),
-                (a.d_redirect_other, b.d_redirect_other),
-                (a.d_redirect_no_file, b.d_redirect_no_file),
-                (a.d_dll_missing, b.d_dll_missing),
-                (a.d_packets_ok, b.d_packets_ok),
-            ] {
-                assert_eq!(count(x), count(y), "{:?}: {y}", lang);
+            for (key, text) in all_strings(lang) {
+                assert!(!text.trim().is_empty(), "{lang:?} {key} is empty");
+                assert_eq!(count(&text), count(&english[&key]), "{lang:?} {key}: {text}");
             }
         }
     }

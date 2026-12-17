@@ -1897,6 +1897,7 @@ dependencies = [
 name = "lookahead-server"
 version = "0.1.2"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "base64",
  "eframe",

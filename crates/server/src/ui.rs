@@ -6,7 +6,7 @@ use crate::state::{ServerHandle, Status, Update};
 use crate::trackir_game::TrackIrGame;
 use crate::tray::{status_rgb, UiRequest};
 use crate::i18n::{self, fill, s, Lang};
-use crate::{autostart, icon, logfile, qr, Cleanup};
+use crate::{autostart, fonts, icon, logfile, qr, Cleanup};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Painter,
     Rect, RichText, Sense, Stroke, TextStyle, Ui, ViewportBuilder, ViewportCommand, ViewportId,
@@ -873,16 +873,20 @@ fn language_row(ui: &mut Ui) {
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut selected = i18n::current();
-            egui::ComboBox::from_id_salt("language")
+            let list = egui::ComboBox::from_id_salt("language")
                 .selected_text(selected.native_name())
-                .width(140.0)
+                .width(180.0)
                 .show_ui(ui, |ui| {
+                    fonts::load_for_picker(ui.ctx());
                     for lang in Lang::ALL {
                         ui.selectable_value(&mut selected, lang, lang.native_name());
                     }
                 });
             if selected != i18n::current() {
                 i18n::set(selected);
+                fonts::use_current(ui.ctx());
+            } else if list.inner.is_none() {
+                fonts::unload_after_picker(ui.ctx());
             }
         });
     });
@@ -923,6 +927,7 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.active.weak_bg_fill = BORDER;
     visuals.selection.bg_fill = AMBER;
     ctx.set_visuals(visuals);
+    fonts::use_current(ctx);
     ctx.style_mut(|style| {
         style.text_styles = [
             (TextStyle::Heading, FontId::proportional(19.0)),
