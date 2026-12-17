@@ -201,7 +201,7 @@ impl App {
     fn run_diagnostics(&mut self) {
         let pps = self.handle.pipeline.get_packets_last_2s();
         let live = self.handle.telemetry_now().is_some();
-        self.diagnostics = Some(DiagnosticEngine::run_all(pps, live));
+        self.diagnostics = Some(DiagnosticEngine::run_all(pps, self.handle.pipeline.link(), live));
     }
 
 }
@@ -257,7 +257,9 @@ impl eframe::App for App {
         self.diagnostics_window(ctx);
         self.games_window(ctx, trackir_game.as_ref());
 
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // At 30 a second the live pose looked like it lagged behind the phone.
+        let live = matches!(status, Status::Tracking | Status::NoFace);
+        ctx.request_repaint_after(Duration::from_millis(if live { 16 } else { 33 }));
     }
 }
 
@@ -335,6 +337,14 @@ impl App {
                         .family(FontFamily::Monospace)
                         .color(TEXT2),
                 );
+                if let Some(link) = snap.link {
+                    ui.label(
+                        RichText::new(format!("· {}", fill(s().jitter, &[&link.jitter_ms])))
+                            .size(12.0)
+                            .family(FontFamily::Monospace)
+                            .color(if link.unstable { WARNING } else { TEXT2 }),
+                    );
+                }
             });
         });
     }
@@ -504,6 +514,9 @@ impl App {
             Update::Phone => s().update_phone_sub,
             Update::Pc => s().update_pc_sub,
         });
+        let unstable = matches!(status, Status::Tracking | Status::NoFace)
+            && self.handle.pipeline.link().is_some_and(|link| link.unstable);
+        let notice = notice.or(unstable.then_some(s().link_unstable));
         let dot = rgb(status_rgb(status, update));
         let connected = self.handle.phone_sessions() > 0;
         let just_centered = self.centered_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));

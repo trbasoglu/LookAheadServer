@@ -256,7 +256,7 @@ mod imp {
         match status {
             Status::Tracking if update.is_none() => format!(
                 "LookAhead · {title}, {}",
-                fill(s().per_second, &[&tc.handle.pipeline.get_packets_last_2s()])
+                fill(s().per_second, &[&tc.handle.pipeline.packets_per_second()])
             ),
             _ => format!("LookAhead · {title}, {sub}"),
         }

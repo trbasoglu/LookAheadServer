@@ -11,12 +11,15 @@ pub const PROTOCOL_VERSION: u8 = 2;
 ///
 /// 2: the PC names the vehicle class (`bus`, `freight_truck`, `unknown`) and the phone no longer
 /// guesses a coach from the axle span, so neither side works right with a level-1 partner.
-pub const COMPAT_LEVEL: u32 = 2;
+///
+/// 3: the phone smooths the pose and sends the steps between camera frames, and the PC writes poses
+/// to the game as they are. A level-2 PC would smooth them again, add a deadzone and drop the roll.
+pub const COMPAT_LEVEL: u32 = 3;
 
 /// The oldest phone level this PC still works fully with. Raise it when a phone must be updated.
-/// Level 2: older phones do not know the `bus` class and draw a coach that reports a connected
-/// trailer as a box trailer.
-pub const MIN_PHONE_LEVEL: u32 = 2;
+/// Level 3: older phones send one pose per camera frame and count on the PC to smooth it, so the
+/// view moves in visible steps.
+pub const MIN_PHONE_LEVEL: u32 = 3;
 pub const PACKET_HEADER_SIZE: usize = 1 + 1 + 4 + 8; // 14
 pub const PACKET_PAYLOAD_SIZE: usize = (6 * 4) + 1;  // 25
 pub const HMAC_SIZE: usize = 8;

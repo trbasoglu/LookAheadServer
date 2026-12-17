@@ -1,4 +1,4 @@
-use lookahead_protocol::shm::TrackIrSharedData;
+use lookahead_protocol::shm::{TrackIrSharedData, TRACKIR_SHM_NAME};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -16,10 +16,25 @@ unsafe impl Send for SharedMemoryWriter {}
 unsafe impl Sync for SharedMemoryWriter {}
 
 impl SharedMemoryWriter {
+    /// The mapping NPClient64.dll reads in the game.
     pub fn new() -> anyhow::Result<Arc<Self>> {
+        Self::open(TRACKIR_SHM_NAME)
+    }
+
+    /// A mapping of its own, so that tests neither disturb each other nor move the view in a
+    /// running game.
+    #[cfg(test)]
+    pub fn for_test() -> Arc<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self::open(&format!("LookAhead_Test_{}_{id}", std::process::id())).unwrap()
+    }
+
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn open(name: &str) -> anyhow::Result<Arc<Self>> {
         #[cfg(windows)]
         {
-            use windows::core::w;
+            use windows::core::HSTRING;
             use windows::Win32::System::Memory::{
                 CreateFileMappingW, MapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
             };
@@ -33,7 +48,7 @@ impl SharedMemoryWriter {
                     PAGE_READWRITE,
                     0,
                     size,
-                    w!("NPClient_SharedMemory"),
+                    &HSTRING::from(name),
                 )?;
 
                 let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
@@ -130,5 +145,18 @@ impl Drop for SharedMemoryWriter {
                 let _ = windows::Win32::Foundation::CloseHandle(self.win_handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_writers_do_not_share_memory() {
+        let (a, b) = (SharedMemoryWriter::for_test(), SharedMemoryWriter::for_test());
+        a.update_pose(10.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        b.update_pose(-20.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(({ a.snapshot().yaw }, { b.snapshot().yaw }), (10.0, -20.0));
     }
 }

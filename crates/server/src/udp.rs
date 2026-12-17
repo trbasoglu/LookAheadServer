@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 
+/// Poses per log line: about ten seconds at the phone's 120 a second.
+const LOG_EVERY: u64 = 1_200;
+
 pub struct UdpReceiver {
     handle: Arc<ServerHandle>,
     auth_key: Arc<tokio::sync::RwLock<String>>,
@@ -43,20 +46,20 @@ impl UdpReceiver {
                                     &mut session_drops
                                 };
                                 *count += 1;
-                                if *count == 1 || count.is_multiple_of(120) {
+                                if *count == 1 || count.is_multiple_of(LOG_EVERY) {
                                     tracing::warn!("Dropped {count} authenticated UDP poses; latest from {peer}: {reason}");
                                 }
                                 continue;
                             }
                             accepted_packets += 1;
-                            if accepted_packets == 1 || accepted_packets.is_multiple_of(120) {
+                            if accepted_packets == 1 || accepted_packets.is_multiple_of(LOG_EVERY) {
                                 tracing::info!("Accepted {} authenticated UDP pose packets (latest from {})", accepted_packets, peer);
                             }
-                            self.handle.pipeline.process_incoming_pose(&packet).await;
+                            self.handle.pipeline.process_incoming_pose(&packet);
                         }
                         Err(e) => {
                             rejected_packets += 1;
-                            if rejected_packets == 1 || rejected_packets % 120 == 0 {
+                            if rejected_packets == 1 || rejected_packets % LOG_EVERY == 0 {
                                 tracing::warn!("Dropped {} invalid UDP pose packets; latest reason: {}", rejected_packets, e);
                             }
                         }

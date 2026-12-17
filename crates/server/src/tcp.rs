@@ -5,7 +5,6 @@ use crate::trackir_game::TrackIrGame;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use lookahead_protocol::mapping::MappingConfig;
 use lookahead_protocol::packet::{COMPAT_LEVEL, MIN_PHONE_LEVEL, PROTOCOL_VERSION};
 use sha2::Sha256;
 use std::net::{IpAddr, SocketAddr};
@@ -258,12 +257,8 @@ async fn command_loop(
             }
             "CMD:CENTER" => {
                 tracing::info!("Center command received from phone");
-                pipeline.center().await;
+                pipeline.center();
                 writer.lock().await.write_all(b"ACK:CENTER\n").await?;
-            }
-            cmd if cmd.starts_with("CMD:SETTINGS") => {
-                parse_and_apply_settings(cmd, pipeline).await;
-                writer.lock().await.write_all(b"SYNC_OK\n").await?;
             }
             _ => {}
         }
@@ -332,34 +327,6 @@ fn decode_hex(input: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
-async fn parse_and_apply_settings(cmd: &str, pipeline: &PosePipeline) {
-    let mut config = MappingConfig::default();
-
-    for part in cmd.split(';') {
-        let mut kv = part.split('=');
-        if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
-            match k {
-                "yaw_sens" => {
-                    if let Ok(val) = v.parse::<f32>() {
-                        config.yaw_scale = val;
-                    }
-                }
-                "pitch_sens" => {
-                    if let Ok(val) = v.parse::<f32>() {
-                        config.pitch_scale = val;
-                    }
-                }
-                "roll" => {
-                    config.roll_scale = if v == "1" { 1.0 } else { 0.0 };
-                }
-                _ => {}
-            }
-        }
-    }
-
-    pipeline.update_mapping(config).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +342,7 @@ mod tests {
         assert_eq!(Update::needed(1, 1), None);
         assert_eq!(phone_update(0), Some(Update::Phone), "phones from before APP lack the bus class");
         assert_eq!(phone_update(1), Some(Update::Phone), "level-1 phones lack the bus class");
+        assert_eq!(phone_update(2), Some(Update::Phone), "level-2 phones count on the PC to smooth the pose");
         assert_eq!(phone_update(COMPAT_LEVEL), None);
         assert_eq!(phone_update(COMPAT_LEVEL + 1), Some(Update::Pc));
     }

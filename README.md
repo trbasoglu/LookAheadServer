@@ -1,9 +1,5 @@
 # LookAhead — Windows PC Server & TrackIR Bridge (ETS2 / ATS)
 
-> **⚠️ TEST DERLEMESİ — 21 Aralık 2026'da sona erer.**
-> Bu derleme yalnızca test amaçlıdır. Production sürümüne geçmeden önce
-> `main.rs` içindeki `EXPIRY` sabitini ve `check_expiry()` fonksiyonunu kaldırın.
-
 <p align="center">
   <b>Android LookAhead uygulamasından gelen baş pozlarını okuyarak Euro Truck Simulator 2 ve American Truck Simulator'e doğrudan TrackIR verisi sağlayan bağımsız, yüksek performanslı Rust sunucusu.</b>
 </p>
@@ -15,10 +11,10 @@
 1. **Opentrack Gerektirmez:**
    - Kendi ürettiği `NPClient64.dll` ile oyunun aradığı TrackIR arayüzünü doğrudan sunar. Harici köprü veya sanal joystick yazılımlarına gerek kalmaz.
 2. **Ultra Düşük Gecikme (UDP):**
-   - 30–60 Hz ikili (binary) UDP soketi üzerinden telefon pozlarını anlık okur.
+   - 120 Hz ikili (binary) UDP soketi üzerinden telefon pozlarını anlık okur.
    - Sıra dışı veya eski paketleri anında eler, HMAC-SHA256 ile sahte paketleri engeller.
-3. **PC Tarafı Filtreleme & Eşleme:**
-   - **One Euro Filter:** Ağ titreşimlerini süzer, durgunken sıfır titreme, hızlı hareketlerde sıfır gecikme sağlar.
+3. **Pozu Olduğu Gibi Aktarır:**
+   - Filtre, ölü bölge, hassasiyet ve kamera kareleri arasındaki ara pozlar telefonda hesaplanır; PC gelen pozu değiştirmeden oyuna yazar.
    - **Kopma Davranışı:** 500 ms poz gelmezse son pozu tutar; 2 saniye boyunca gelmezse kamera görüntüsünü yumuşakça merkeze (0, 0, 0) çeker.
 4. **Paylaşımlı Bellek (Shared Memory):**
    - Windows üzerinde `NPClient_SharedMemory` alanına pozları yazar; `NPClient64.dll` bu bellekten sıfır gecikmeyle okuyarak oyuna aktarır.
@@ -45,7 +41,7 @@
 LookAhead-Server/
 ├── Cargo.toml                # Kök workspace manifestosu
 ├── crates/
-│   ├── protocol/             # İkili PosePacket ayrıştırma, HMAC, OneEuroFilter, PoseMapper, Shm struct
+│   ├── protocol/             # İkili PosePacket ayrıştırma, HMAC, Shm struct
 │   ├── npclient/             # NPClient64.dll (cdylib) TrackIR C-ABI istemci kütüphanesi
 │   └── server/               # Tokio async UDP/TCP sunucusu, mDNS, SharedMemoryWriter, Tanı motoru, Tray menüsü
 └── assets/                   # İkonlar ve kaynaklar

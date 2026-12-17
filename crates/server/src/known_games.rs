@@ -77,7 +77,7 @@ impl KnownGames {
     }
 
     #[cfg(test)]
-    fn in_memory() -> Self {
+    pub(crate) fn in_memory() -> Self {
         Self { file: None, games: Mutex::new(Vec::new()) }
     }
 

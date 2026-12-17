@@ -1,4 +1,5 @@
 use crate::i18n::{fill, s};
+use crate::link_quality::LinkQuality;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,7 +30,7 @@ impl DiagnosticCheckResult {
 pub struct DiagnosticEngine;
 
 impl DiagnosticEngine {
-    pub fn run_all(packets_last_second: u32, telemetry_live: bool) -> Vec<DiagnosticCheckResult> {
+    pub fn run_all(packets_last_second: u32, link: Option<LinkQuality>, telemetry_live: bool) -> Vec<DiagnosticCheckResult> {
         vec![
             Self::check_registry(),
             Self::check_dll_exists(),
@@ -37,6 +38,7 @@ impl DiagnosticEngine {
             Self::check_game_config(s().d_ats, "American Truck Simulator"),
             Self::check_firewall(),
             Self::check_incoming_packets(packets_last_second),
+            Self::check_link(link),
             Self::check_telemetry(telemetry_live),
         ]
     }
@@ -101,6 +103,18 @@ impl DiagnosticEngine {
             DiagnosticCheckResult::ok(name, fill(s().d_packets_ok, &[&packets_last_second]))
         } else {
             DiagnosticCheckResult::problem(name, s().d_packets_none, None)
+        }
+    }
+
+    fn check_link(link: Option<LinkQuality>) -> DiagnosticCheckResult {
+        let name = s().d_link;
+        match link {
+            Some(link) if link.unstable => {
+                DiagnosticCheckResult::problem(name, fill(s().d_link_bad, &[&link.late_percent]), None)
+            }
+            Some(link) => DiagnosticCheckResult::ok(name, fill(s().jitter, &[&link.jitter_ms])),
+            // Whether packets come at all is the check before this one.
+            None => DiagnosticCheckResult::ok(name, s().d_link_unknown),
         }
     }
 
@@ -195,6 +209,15 @@ pub fn read_npclient_registry_path() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unstable_link_is_a_problem() {
+        let link = LinkQuality { jitter_ms: 90, late_percent: 18, unstable: true };
+        let bad = DiagnosticEngine::check_link(Some(link));
+        assert!(!bad.passed && bad.details.contains("18"));
+        assert!(DiagnosticEngine::check_link(Some(LinkQuality { unstable: false, ..link })).passed);
+        assert!(DiagnosticEngine::check_link(None).passed);
+    }
 
     #[test]
     fn enables_trackir_in_config() {

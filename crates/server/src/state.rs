@@ -330,9 +330,10 @@ mod tests {
 
     fn handle() -> Arc<ServerHandle> {
         ServerHandle::new(
-            PosePipeline::new(crate::shm_writer::SharedMemoryWriter::new().unwrap()),
+            PosePipeline::new(crate::shm_writer::SharedMemoryWriter::for_test()),
             watch::channel(None).1,
             watch::channel(None).1,
+            Arc::new(KnownGames::in_memory()),
             Arc::new(Mutex::new(OutputOwner::Ours)),
             String::new(),
             0,

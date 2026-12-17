@@ -17,6 +17,7 @@ mod tcp;
 mod telemetry;
 mod game_title;
 mod known_games;
+mod link_quality;
 mod trackir_game;
 mod tray;
 mod udp;
@@ -52,35 +53,7 @@ impl Cleanup {
     }
 }
 
-/// TEST BUILD — expires 2026-12-21. Remove before production release.
-const EXPIRY: (i32, u32, u32) = (2026, 12, 21);
-
-fn check_expiry() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    // Days since epoch for a given (year, month, day) — no external crate needed.
-    fn days(y: i32, m: u32, d: u32) -> i64 {
-        // Rata Die algorithm
-        let m = m as i32; let d = d as i32;
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = y.div_euclid(400);
-        let yoe = y.rem_euclid(400) as i64;
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as i64 + 2) / 5 + d as i64 - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era as i64 * 146097 + doe - 719468
-    }
-    let now_days = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64 / 86400;
-    let exp_days = days(EXPIRY.0, EXPIRY.1, EXPIRY.2);
-    if now_days >= exp_days {
-        eprintln!("Bu test derlemesinin süresi dolmuştur. Lütfen güncel sürümü kullanın.");
-        std::process::exit(1);
-    }
-}
-
 fn main() -> anyhow::Result<()> {
-    check_expiry();
     init_logging();
     i18n::init();
 
@@ -155,10 +128,10 @@ async fn start_services() -> anyhow::Result<(Arc<ServerHandle>, Arc<Cleanup>)> {
     // Smoothly return to center when the phone stops sending.
     let pipeline_ticker = Arc::clone(&pipeline);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        let mut interval = tokio::time::interval(Duration::from_millis(16));
         loop {
             interval.tick().await;
-            pipeline_ticker.tick_timeout_and_smooth_center().await;
+            pipeline_ticker.tick_silence();
         }
     });
 
